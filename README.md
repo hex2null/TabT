@@ -56,6 +56,33 @@ git clone https://github.com/hex2null/TabT.git tabt && cd tabt
 make run     # build, bundle into dist/TabT Dev.app, code-sign, launch
 ```
 
+## Multiple instances and documents
+
+Choose **File → New Instance** (⌘N) to open another TabT process. Each instance has its own
+terminals, settings and saved layout. The first uses the existing `layout.conf`; additional
+instances reuse the first available numbered layout when reopened.
+
+To group two TabT instances, drag one window by its title bar and release the pointer
+over the other window’s toolbar. **Workspace 1** and **Workspace 2** span the window below the toolbar, above both the sidebar and the main pane.
+Each workspace keeps its own sidebar, live shells and open documents. Click the overlapping
+rectangles to separate the windows. Grouping lasts until you separate them or close a window.
+
+To move a terminal or Markdown tab, drag its sidebar row onto another TabT window’s
+sidebar. Drop a terminal on a group to add it there. In a grouped window, drop the row
+on the other workspace’s tab above the sidebar. The running shell and scrollback move
+with the terminal. Markdown moves include unsaved text and selection, but start a new
+undo history. If the destination already has the file open, the original tab stays put.
+
+Choose **File → Open…** (⌘O) to edit a UTF-8 Markdown file with a live, side-by-side preview,
+or to view an image such as SVG, PNG or JPEG. **File → New Markdown Document** starts a blank
+document. Markdown files appear alongside terminals in the sidebar. Click a filename
+to resume editing, or select a terminal to return to its shell. Both panes follow the TabT theme. Local images can be loaded from the document’s
+folder and its subfolders. Choose **View → Toggle Full Markdown Preview** to hide or show
+the editor. Press ⌘S to save, or ⌘W to close the selected document.
+
+In **Settings → Files**, choose **Set TabT as Default…** to open all Markdown files
+(`.md` and `.markdown`) with TabT in macOS. The development build registers TabT Dev instead.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action | | Shortcut | Action |

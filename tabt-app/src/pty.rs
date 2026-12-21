@@ -176,8 +176,12 @@ unsafe fn spawn_inner(cols: u16, rows: u16, cwd: &str, shell: &str) -> Option<(R
 /// taken over the foreground. Returns `false` (nothing to protect) if the fd is no longer a
 /// valid controlling terminal, e.g. the tab is already being torn down.
 pub fn has_foreground_job(master_fd: RawFd, shell_pid: libc::pid_t) -> bool {
+    foreground_job(master_fd, shell_pid).is_some()
+}
+
+pub fn foreground_job(master_fd: RawFd, shell_pid: libc::pid_t) -> Option<libc::pid_t> {
     let pgrp = unsafe { libc::tcgetpgrp(master_fd) };
-    pgrp > 0 && pgrp != shell_pid
+    (pgrp > 0 && pgrp != shell_pid).then_some(pgrp)
 }
 
 /// A child-side failure (setsid/ioctl/execv): only the freshly-forked child process exits here,

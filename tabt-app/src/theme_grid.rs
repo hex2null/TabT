@@ -23,7 +23,7 @@ use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSi
 
 use crate::app::AppController;
 use crate::theme::{self, Rgb, Theme};
-use crate::view::{draw_truncated, make_attrs, ns_color, rect, round_fill, round_stroke};
+use crate::view::{draw_truncated, grid_attrs, ns_color, rect, round_fill, round_stroke};
 
 /// Cards per row. Two, not three: at the settings panel's width three cards are too narrow for
 /// the longest shipped theme name ("Catppuccin Mocha"), and a preview whose label is elided is
@@ -279,7 +279,7 @@ fn sample(t: &Theme, idx: usize, mono_dim: f64) -> Rgb {
 /// Draw one run of the miniature's monospace text and return the x the next run starts at.
 /// Advancing by cell width rather than by measured text keeps the runs on the terminal's own grid.
 fn draw_run(font: &Retained<NSFont>, text: &str, x: f64, y: f64, cw: f64, color: Rgb) -> f64 {
-    let attrs = make_attrs(font, Some(&ns_color(color)));
+    let attrs = grid_attrs(font, Some(&ns_color(color)));
     unsafe { NSString::from_str(text).drawAtPoint_withAttributes(NSPoint::new(x, y), Some(&attrs)) };
     x + text.chars().count() as f64 * cw
 }

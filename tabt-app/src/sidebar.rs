@@ -17,11 +17,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
+    NSCompositingOperation, NSImage,
     NSColor, NSEvent, NSEventModifierFlags, NSFont, NSFontWeightSemibold,
     NSGraphicsContext, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
     NSRectClip, NSRectFill, NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
-use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{MainThreadMarker, NSData, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSZeroRect};
 
 use crate::app::{AppController, DropAt, ItemSnap, SessionState, Snapshot, TabSnap, TopItem};
 use crate::card::CARD_INSET;
@@ -634,11 +635,6 @@ impl SidebarView {
         Press::None
     }
 
-    fn point_y(&self, event: &NSEvent) -> f64 {
-        let p = unsafe { event.locationInWindow() };
-        self.convertPoint_fromView(p, None).y
-    }
-
     /// The x that separates the dual-button row's two sides. Shared by the press split in
     /// `on_down`, the hover split in `draw_actions` and the hover key, so the three cannot drift.
     /// Note it splits the whole row width, not just the buttons: a press in either margin still
@@ -1039,6 +1035,10 @@ impl SidebarView {
     /// Note what is absent: selection, for the state's part of it. It used to make the dot green,
     /// which is why green has always meant "the tab you are looking at" rather than "running".
     fn draw_session_icon(row: &Row, fg: theme::Rgb, y: f64) {
+        if matches!(row.kind, Press::Tab(id, _) if crate::documents::is_document(id)) {
+            draw_symbol("doc.text", rect(row.indent, y, ICON_W, ICON_H), fg);
+            return;
+        }
         // Index defensively: the color index comes from the on-disk layout file and may be anything.
         let explicit = dot_colors().get(row.dot as usize).filter(|_| row.dot != 0).map(|(_, c)| *c);
         let hue = match (explicit, row.state) {
@@ -1080,9 +1080,7 @@ impl SidebarView {
 
     /// The row of side-by-side "Terminal" and "Group" buttons.
     ///
-    /// "Group" is the icon alone, in a square button at the trailing edge: `plus.rectangle.on.folder`
-    /// draws the whole sentence its label used to spell out, and the width that frees goes to
-    /// "Terminal", the one of the two that is pressed all day.
+    /// The icon-only New Group button occupies the trailing square.
     fn draw_actions(&self, row: &Row, w: f64) {
         let hovering = self.ivars().hovering.get() && !self.ivars().dragging.get();
         let hx = self.ivars().hover_x.get();
@@ -1103,7 +1101,7 @@ impl SidebarView {
 
         let rbg = if hover_right { CHIP_HOVER } else { CHIP_BG };
         round_fill(right, 7.0, &overlay(rbg));
-        Self::draw_btn_icon(right, "plus.rectangle.on.folder", text_secondary());
+        Self::draw_folder_plus(right, crate::toolbar::icon_tone());
     }
 
     /// Button content: icon + text, horizontally centered.
@@ -1120,15 +1118,32 @@ impl SidebarView {
         }
     }
 
-    /// Icon-only button content: the symbol centered in the button, at the size a labeled one gives
-    /// its icon plus a shade — with no text beside it to set the scale, the glyph is the button.
-    /// `draw_symbol` centers at the symbol's natural size, so a wide glyph in a square box stays
-    /// centered rather than being squeezed into it.
-    fn draw_btn_icon(r: NSRect, icon: &str, col: (f64, f64, f64)) {
-        const S: f64 = 15.0;
-        let cx = r.origin.x + r.size.width / 2.0;
-        let cy = r.origin.y + r.size.height / 2.0;
-        draw_symbol(icon, rect(cx - S / 2.0, cy - S / 2.0, S, S), col);
+    /// Render Lucide’s 24-unit paths at 18 pt with a 1.2 pt stroke.
+    /// Only the theme tint changes. See bundle/Lucide-LICENSE.txt.
+    fn draw_folder_plus(r: NSRect, color: theme::Rgb) {
+        thread_local! {
+            static ICON: RefCell<Option<(theme::Rgb, Retained<NSImage>)>> = const { RefCell::new(None) };
+        }
+        ICON.with(|cache| {
+            let mut cached = cache.borrow_mut();
+            if cached.as_ref().map(|(tone, _)| *tone) != Some(color) {
+                let byte = |v: f64| (v * 255.0).round() as u8;
+                let tint = format!("#{:02x}{:02x}{:02x}", byte(color.0), byte(color.1), byte(color.2));
+                let svg = include_str!("../../bundle/folder-plus.svg").replace("currentColor", &tint);
+                let data = NSData::with_bytes(svg.as_bytes());
+                *cached = NSImage::initWithData(NSImage::alloc(), &data).map(|img| (color, img));
+            }
+            let Some((_, image)) = cached.as_ref() else { return };
+            unsafe {
+                let size = image.size();
+                let x = (r.origin.x + (r.size.width - size.width) / 2.0).round();
+                let y = (r.origin.y + (r.size.height - size.height) / 2.0).round();
+                image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                    NSRect::new(NSPoint::new(x, y), size), NSZeroRect,
+                    NSCompositingOperation::SourceOver, 1.0, true, None,
+                );
+            }
+        });
     }
 
     /// Shortcut hint: small monospace text right-aligned to `right_x`, vertically centered at `cy` (no background).
@@ -1196,20 +1211,32 @@ impl SidebarView {
         let query = self.ivars().query.borrow().clone();
         let rows = self.build_rows(snap, &query, self.scroll());
         let y = self.ivars().cur_y.get();
+        Self::drop_at_y(&rows, dragged, y)
+    }
+
+    pub fn incoming_drop(&self, snap: &Snapshot, y: f64) -> DropAt {
+        let rows = self.build_rows(snap, &self.ivars().query.borrow(), self.scroll());
+        let at = if y < 0.0 { DropAt::Top { before: None } }
+            else { Self::drop_at_y(&rows, 0, y) };
+        if self.ivars().searching.get() { self.exit_search(); }
+        at
+    }
+
+    fn drop_at_y(rows: &[Row], dragged: u64, y: f64) -> DropAt {
         let hit = rows.iter().find(|r| y >= r.top && y < r.top + r.h);
         match hit.map(|r| (r.kind, r.top)) {
             Some((Press::Group(gi), top)) => {
                 if y < top + GROUP_EDGE_BAND {
                     DropAt::Top { before: Some(TopItem::Group(gi)) }
                 } else {
-                    DropAt::InGroup { gi, before: Self::group_anchor(&rows, gi, y, dragged) }
+                    DropAt::InGroup { gi, before: Self::group_anchor(rows, gi, y, dragged) }
                 }
             }
             Some((Press::Tab(_, g), _)) if g != UNGROUPED => {
-                DropAt::InGroup { gi: g, before: Self::group_anchor(&rows, g, y, dragged) }
+                DropAt::InGroup { gi: g, before: Self::group_anchor(rows, g, y, dragged) }
             }
             _ => DropAt::Top {
-                before: Self::top_anchor(&Self::top_spans(&rows, Some(TopItem::Tab(dragged))), y),
+                before: Self::top_anchor(&Self::top_spans(rows, Some(TopItem::Tab(dragged))), y),
             },
         }
     }
@@ -1228,6 +1255,10 @@ impl SidebarView {
     /// because at the same x an insertion at the end of a group and one after that whole group are
     /// the same picture; indented, it says which.
     fn drop_mark(&self, snap: &Snapshot) -> Option<DropMark> {
+        if !self.ivars().query.borrow().is_empty()
+            || matches!(self.ivars().press.get(), Press::Tab(id, _) if crate::documents::is_document(id)) {
+            return None;
+        }
         let query = self.ivars().query.borrow().clone();
         let rows = self.build_rows(snap, &query, self.scroll());
         let list_bottom = rows
@@ -1391,7 +1422,7 @@ impl SidebarView {
     /// otherwise anchor to a clipped coordinate. The redraw is flushed rather than merely
     /// invalidated: `popUpMenuPositioning…` runs its own modal loop, so an invalidated view would
     /// still show the pre-scroll rows underneath the menu.
-    fn reveal_active_row(&self) -> Option<(u64, f64)> {
+    pub(crate) fn reveal_active_row(&self) -> Option<(u64, f64)> {
         let ctrl = self.controller()?;
         let snap = ctrl.snapshot();
         let active = snap.active?;
@@ -1486,7 +1517,7 @@ impl SidebarView {
         // used to be, now that the icon has absorbed it.
         if let Press::Tab(id, grp) = press {
             let indent = if grp == UNGROUPED { 16.0 } else { 26.0 };
-            if x >= indent - 3.0 && x <= indent + ICON_W + 3.0 {
+            if !crate::documents::is_document(id) && x >= indent - 3.0 && x <= indent + ICON_W + 3.0 {
                 press = Press::TabDot(id);
             }
         }
@@ -1498,21 +1529,26 @@ impl SidebarView {
     }
 
     fn on_drag(&self, event: &NSEvent) {
-        // Dragging is only enabled when there's no search filter: while filtering, rows are a matched subset, so the drop position would be misaligned with the actual reordering.
-        let draggable = matches!(self.ivars().press.get(), Press::Tab(..) | Press::Group(_))
-            && self.ivars().query.borrow().is_empty();
-        if draggable {
-            let y = self.point_y(event);
-            if (y - self.ivars().start_y.get()).abs() > 4.0 {
-                self.ivars().dragging.set(true);
-                // A drag suppresses the hover wash entirely, and no motion event arrives while it
-                // runs — so drop the cached row, or a gesture that ends where it began would leave
-                // the pointer's row looking un-hovered until it moves to a different one.
-                self.ivars().hover_key.set(HoverKey { row: Press::None, half: 0 });
+        let p = self.convertPoint_fromView(unsafe { event.locationInWindow() }, None);
+        let vertical = (p.y - self.ivars().start_y.get()).abs() > 4.0;
+        let horizontal = (p.x - self.ivars().cur_x.get()).abs() > 5.0;
+        let dragging = self.ivars().dragging.get();
+        match self.ivars().press.get() {
+            Press::Tab(id, _) | Press::TabDot(id) if dragging || horizontal || vertical => {
+                // An icon click still opens the color picker. Dragging the icon
+                // moves the same session as dragging its title.
+                if !dragging && matches!(self.ivars().press.get(), Press::TabDot(_)) {
+                    self.ivars().press.set(Press::Tab(id, UNGROUPED));
+                }
+                if let Some(ctrl) = self.controller() { ctrl.drag_feedback(id); }
             }
-            self.ivars().cur_y.set(y);
-            unsafe { self.setNeedsDisplay(true) };
+            Press::Group(_) if (dragging || vertical) && self.ivars().query.borrow().is_empty() => {}
+            _ => return,
         }
+        self.ivars().dragging.set(true);
+        self.ivars().hover_key.set(HoverKey { row: Press::None, half: 0 });
+        self.ivars().cur_y.set(p.y);
+        unsafe { self.setNeedsDisplay(true) };
     }
 
     fn on_up(&self, event: &NSEvent) {
@@ -1524,9 +1560,11 @@ impl SidebarView {
         if self.ivars().dragging.get() {
             match press {
                 Press::Tab(id, _) => {
-                    let snap = ctrl.snapshot();
-                    let at = self.tab_drop_target(&snap, id);
-                    ctrl.move_tab(id, at);
+                    if !ctrl.finish_drag(id) && !crate::documents::is_document(id)
+                        && self.ivars().query.borrow().is_empty() {
+                        let at = self.tab_drop_target(&ctrl.snapshot(), id);
+                        ctrl.move_tab(id, at);
+                    }
                 }
                 Press::Group(gi) => {
                     // A group lands in the same list its sessions do, so it is placed the same way:
@@ -1545,7 +1583,9 @@ impl SidebarView {
                 Press::Tab(id, _) => {
                     // Double-click → rename in place; single click → select, or deselect when it is
                     // already the active tab (the terminal area falls back to the placeholder).
-                    if unsafe { event.clickCount() } >= 2 {
+                    if crate::documents::is_document(id) {
+                        ctrl.select(id);
+                    } else if unsafe { event.clickCount() } >= 2 {
                         self.start_edit(Editing::Tab(id));
                     } else {
                         ctrl.toggle_select(id);
@@ -1772,6 +1812,12 @@ impl SidebarView {
     /// Tab "more" menu: rename / reveal / lock-unlock / close (Close is disabled while locked).
     fn open_tab_menu(&self, id: u64) {
         let mtm = MainThreadMarker::new().expect("main thread");
+        if crate::documents::is_document(id) {
+            let menu = NSMenu::new(mtm);
+            menu.addItem(&self.menu_item("Close", sel!(tabClose:), id as isize));
+            self.popup(&menu);
+            return;
+        }
         let locked = self.tab_locked(id);
         let menu = NSMenu::new(mtm);
         // Manage item enablement ourselves so a locked tab's Close renders greyed-out (AppKit's

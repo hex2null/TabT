@@ -14,6 +14,7 @@ mod branding;
 mod card;
 mod config;
 mod divider;
+mod documents;
 mod header;
 mod menu;
 mod placeholder;
@@ -83,7 +84,7 @@ fn main() {
             false,
         )
     };
-    unsafe { window.setReleasedWhenClosed(false) };
+    unsafe { window.setReleasedWhenClosed(false); }
     // Disable window state restoration, otherwise macOS overrides this contentRect with the last saved window size.
     let _: () = unsafe { msg_send![&*window, setRestorable: false] };
     window.setTitle(&NSString::from_str(branding::APP_NAME));
@@ -174,6 +175,7 @@ fn main() {
         divider.clone(),
     );
     controller.bootstrap();
+    controller.connect_documents();
 
     // ---- Menu bar + shortcuts (target must stay alive for the app's runtime) ----
     let menu_target = menu::MenuTarget::new(mtm);

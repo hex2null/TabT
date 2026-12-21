@@ -18,13 +18,13 @@ use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, Declare
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeightRegular,
     NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageSymbolScale,
-    NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard,
+    NSKernAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard,
     NSPasteboardTypeString, NSRectFill, NSResponder, NSStringDrawing, NSTextInputClient,
     NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSInteger,
-    NSMutableDictionary, NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect, NSSize,
+    NSMutableDictionary, NSNumber, NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect, NSSize,
     NSString, NSUInteger,
 };
 
@@ -63,8 +63,7 @@ fn pad() -> f64 {
 const CARET_W: f64 = 2.0;
 /// Extra vertical space added to each row on top of the natural glyph height (line spacing).
 /// Glyphs are centered within the taller row, so half the gap sits above and half below.
-/// Zero means the standard/default line height (the font's own natural glyph height).
-const LINE_GAP: f64 = 0.0;
+const LINE_GAP: f64 = 2.0;
 
 /// Callback for the shell exiting on its own (EOF/read error): (context, tab id). The tab and its
 /// view are kept alive — TermView shows a "session ended" placeholder (see `mark_ended`) until the
@@ -614,6 +613,15 @@ impl TermView {
         unsafe { msg_send_id![super(this), initWithFrame: frame] }
     }
 
+    pub fn transfer_grid(&self) -> std::cell::Ref<'_, Grid> {
+        self.ivars().grid.borrow()
+    }
+
+    pub fn install_grid(&self, grid: Grid, ended: bool) {
+        self.ivars().ended.set(ended);
+        *self.ivars().grid.borrow_mut() = grid;
+    }
+
     /// Current working directory (reported via OSC 7, used for "Open in Finder" and session restore).
     pub fn cwd(&self) -> String {
         self.ivars().grid.borrow().cwd().to_string()
@@ -662,6 +670,15 @@ impl TermView {
     /// Whether a BEL arrived since this was last called, clearing the flag.
     pub fn take_bell(&self) -> bool {
         self.ivars().grid.borrow_mut().take_bell()
+    }
+
+    pub fn clear_title(&self) {
+        self.ivars().grid.borrow_mut().clear_title();
+        self.ivars().last_title.borrow_mut().clear();
+    }
+
+    pub fn take_progress(&self) -> Option<tabt_core::Progress> {
+        self.ivars().grid.borrow_mut().take_progress()
     }
 
     /// The shell's last reported title (OSC 0/1/2); empty when it has never set one.
@@ -777,6 +794,8 @@ impl TermView {
     pub fn restart(&self, fd: RawFd, cols: usize, rows: usize) {
         self.ivars().master_fd.set(fd);
         *self.ivars().grid.borrow_mut() = Grid::new(cols, rows);
+        self.ivars().last_title.borrow_mut().clear();
+        self.ivars().last_cwd.borrow_mut().clear();
         // A fresh Grid starts at the built-in history cap, so the configured depth has to be
         // re-applied — otherwise restarting an ended shell silently resets the user's scrollback.
         self.set_scrollback(settings::scrollback());
@@ -1204,7 +1223,6 @@ impl TermView {
                 if !text.trim().is_empty() {
                     let font = if flags & BOLD != 0 { &font_bold } else { &font };
                     let color = ns_color(fg);
-                    let attrs = make_attrs(font, Some(&color));
                     // The wide lead is the run's last cell: split it off so the narrow cells before it
                     // keep their grid positions and the wide glyph gets its own centered placement.
                     // Checked against the char itself: a narrow char printed over a wide lead leaves the
@@ -1214,9 +1232,13 @@ impl TermView {
                     } else {
                         None
                     };
-                    let ns = NSString::from_str(&text);
-                    unsafe { ns.drawAtPoint_withAttributes(NSPoint::new(run_x, y + LINE_GAP / 2.0), Some(&attrs)) };
+                    if !text.is_empty() {
+                        let attrs = grid_attrs(font, Some(&color));
+                        let ns = NSString::from_str(&text);
+                        unsafe { ns.drawAtPoint_withAttributes(NSPoint::new(run_x, y + LINE_GAP / 2.0), Some(&attrs)) };
+                    }
                     if let Some(ch) = wide {
+                        let attrs = make_attrs(font, Some(&color));
                         draw_wide(ch, pad() + (c - 1) as f64 * cw, y, cw, &attrs);
                     }
                 }
@@ -1252,12 +1274,14 @@ impl TermView {
                             ns_color(fg).set();
                             NSRectFill(rect(x, y, cur_w, lh));
                         }
-                        if cell.ch != ' ' {
+                        if cell.ch != ' ' && cell.flags & WIDE_TRAILER == 0 {
                             let color = ns_color(bg);
-                            let attrs = make_attrs(&font, Some(&color));
+                            let face = if cell.flags & BOLD != 0 { &font_bold } else { &font };
                             if cur_w > cw {
+                                let attrs = make_attrs(face, Some(&color));
                                 draw_wide(cell.ch, x, y, cw, &attrs);
                             } else {
+                                let attrs = grid_attrs(face, Some(&color));
                                 let ns = NSString::from_str(&cell.ch.to_string());
                                 unsafe { ns.drawAtPoint_withAttributes(NSPoint::new(x, y + LINE_GAP / 2.0), Some(&attrs)) };
                             }
@@ -1471,9 +1495,25 @@ pub(crate) fn draw_symbol(name: &str, rect: NSRect, color: Rgb) {
 
 /// Measure the width/height of a single monospace-font character, used to convert the window content size into cols/rows.
 pub fn cell_metrics(font: &Retained<NSFont>) -> (f64, f64) {
-    let attrs = make_attrs(font, None);
+    let attrs = grid_attrs(font, None);
     let sz = unsafe { NSString::from_str("M").sizeWithAttributes(Some(&attrs)) };
-    (sz.width, sz.height + LINE_GAP)
+    (sz.width, sz.height.ceil() + LINE_GAP)
+}
+
+/// Measure and draw single-column runs with identical tracking. Keep fractional
+/// advances so a long run ends at the same column even when split by ANSI colors.
+/// Wide glyphs are positioned individually and retain their natural width.
+pub(crate) fn grid_attrs(
+    font: &Retained<NSFont>,
+    fg: Option<&Retained<NSColor>>,
+) -> Retained<NSMutableDictionary<NSString, AnyObject>> {
+    let mut attrs = make_attrs(font, fg);
+    unsafe {
+        let kern = NSNumber::numberWithDouble(-0.02 * font.pointSize());
+        let value = Retained::cast::<AnyObject>(kern);
+        attrs.setObject_forKey(&value, ProtocolObject::from_ref(NSKernAttributeName));
+    }
+    attrs
 }
 
 /// Build an NSString drawing-attributes dictionary: font required, foreground color optional.
@@ -1647,5 +1687,34 @@ pub(crate) mod dispatch {
         pub fn dispatch_source_set_event_handler_f(source: Source, handler: FunctionT);
         pub fn dispatch_resume(object: Source);
         pub fn dispatch_source_cancel(source: Source);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_runs_stay_on_grid_with_vertical_clearance() {
+        objc2::rc::autoreleasepool(|_| {
+            for size in [10.0, 13.0, 18.0, 24.0] {
+                let font = unsafe {
+                    NSFont::fontWithName_size(&NSString::from_str("Menlo"), size).unwrap()
+                };
+                let (cw, lh) = cell_metrics(&font);
+                let natural = make_attrs(&font, None);
+                let attrs = grid_attrs(&font, None);
+                let sample = "Mg_09|[]".repeat(20);
+                let line = NSString::from_str(&sample);
+                let original = unsafe { line.sizeWithAttributes(Some(&natural)) };
+                let drawn = unsafe { line.sizeWithAttributes(Some(&attrs)) };
+                assert!(drawn.width < original.width);
+                assert!((drawn.width - cw * sample.len() as f64).abs() < 0.01);
+                for text in ["Ågj_", "中文"] {
+                    let glyph = unsafe { NSString::from_str(text).sizeWithAttributes(Some(&natural)) };
+                    assert!(lh >= glyph.height + 2.0);
+                }
+            }
+        });
     }
 }

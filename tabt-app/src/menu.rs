@@ -54,6 +54,30 @@ declare_class!(
             }
         }
 
+        #[method(newInstance:)]
+        fn new_instance(&self, _s: Option<&AnyObject>) {
+            unsafe { crate::documents::tabt_new_instance() };
+        }
+        #[method(saveMarkdown:)]
+        fn save_markdown(&self, _s: Option<&AnyObject>) {
+            unsafe { crate::documents::tabt_save_markdown() };
+        }
+        #[method(toggleMarkdownPreview:)]
+        fn toggle_preview(&self, _s: Option<&AnyObject>) {
+            unsafe { crate::documents::tabt_toggle_preview() };
+        }
+        #[method(newMarkdown:)]
+        fn new_markdown(&self, _s: Option<&AnyObject>) {
+            unsafe { crate::documents::tabt_new_markdown() };
+        }
+        #[method(openTabtDocument:)]
+        fn open_document(&self, _s: Option<&AnyObject>) {
+            unsafe { crate::documents::tabt_open_document() };
+        }
+        #[method(applicationShouldOpenUntitledFile:)]
+        fn should_open_untitled(&self, _s: Option<&AnyObject>) -> bool {
+            false
+        }
         #[method(newTerminal:)]
         fn new_terminal(&self, _s: Option<&AnyObject>) {
             self.with(|c| c.add_tab_default());
@@ -64,7 +88,9 @@ declare_class!(
         }
         #[method(closeTab:)]
         fn close_tab(&self, _s: Option<&AnyObject>) {
-            self.with(|c| c.close_active_tab());
+            if !unsafe { crate::documents::tabt_close_document_window() } {
+                self.with(|c| c.close_active_tab());
+            }
         }
         #[method(toggleSidebar:)]
         fn toggle_sidebar(&self, _s: Option<&AnyObject>) {
@@ -192,7 +218,13 @@ declare_class!(
         fn app_should_terminate(&self, _s: Option<&AnyObject>) -> NSApplicationTerminateReply {
             let p = self.ivars().controller.get();
             let proceed = p.is_null() || unsafe { &*p }.confirm_quit();
-            if proceed { NSApplicationTerminateReply::NSTerminateNow } else { NSApplicationTerminateReply::NSTerminateCancel }
+            if !proceed {
+                NSApplicationTerminateReply::NSTerminateCancel
+            } else if unsafe { crate::documents::tabt_review_documents() } {
+                NSApplicationTerminateReply::NSTerminateLater
+            } else {
+                NSApplicationTerminateReply::NSTerminateNow
+            }
         }
 
         // As the window delegate: re-center the traffic lights after macOS relays them out on resize.
@@ -321,6 +353,12 @@ pub fn build_menu(mtm: MainThreadMarker, app: &NSApplication, target: &MenuTarge
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add(mtm, &app_menu, &format!("Quit {name}"), Some(sel!(terminate:)), None, "q", false);
 
+    let file = submenu(mtm, &menubar, "File", target);
+    add(mtm, &file, "New Instance", Some(sel!(newInstance:)), Some(target), "n", false);
+    add(mtm, &file, "New Markdown Document", Some(sel!(newMarkdown:)), Some(target), "", false);
+    add(mtm, &file, "Open…", Some(sel!(openTabtDocument:)), Some(target), "o", false);
+    add(mtm, &file, "Save", Some(sel!(saveMarkdown:)), Some(target), "s", false);
+
     // ---- Shell ----
     let shell = submenu(mtm, &menubar, "Shell", target);
     add(mtm, &shell, "New Terminal", Some(sel!(newTerminal:)), Some(target), "t", false);
@@ -342,6 +380,9 @@ pub fn build_menu(mtm: MainThreadMarker, app: &NSApplication, target: &MenuTarge
 
     // ---- Edit (target=nil → first responder TermView) ----
     let edit = submenu(mtm, &menubar, "Edit", target);
+    add(mtm, &edit, "Undo", Some(sel!(undo:)), None, "z", false);
+    add(mtm, &edit, "Redo", Some(sel!(redo:)), None, "z", true);
+    add(mtm, &edit, "Cut", Some(sel!(cut:)), None, "x", false);
     add(mtm, &edit, "Copy", Some(sel!(copy:)), None, "c", false);
     add(mtm, &edit, "Paste", Some(sel!(paste:)), None, "v", false);
     add(mtm, &edit, "Select All", Some(sel!(selectAll:)), None, "a", false);
@@ -350,6 +391,7 @@ pub fn build_menu(mtm: MainThreadMarker, app: &NSApplication, target: &MenuTarge
 
     // ---- View (color/font and other settings have been merged into the sidebar's bottom "Settings"; only zoom shortcuts remain here) ----
     let view = submenu(mtm, &menubar, "View", target);
+    add(mtm, &view, "Toggle Full Markdown Preview", Some(sel!(toggleMarkdownPreview:)), Some(target), "", false);
     add(mtm, &view, "Toggle Sidebar", Some(sel!(toggleSidebar:)), Some(target), "b", false);
     // ⌃↩ — opens the context menu of the hovered sidebar row, else the active tab's.
     add_mods(

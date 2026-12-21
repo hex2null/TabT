@@ -56,7 +56,7 @@ bundle: build
 	cp bundle/themes.conf "$(BUNDLE)/Resources/"
 	# Credits shown by the standard About panel (the app menu's "About"); carries the repository
 	# link. Same rule as above: it has to land before codesign.
-	cp bundle/Credits.rtf "$(BUNDLE)/Resources/"
+	cp bundle/Credits.rtf bundle/Lucide-LICENSE.txt "$(BUNDLE)/Resources/"
 	# Artwork for the toolbar's claude/codex buttons (toolbar::bundled_image). Same rule again:
 	# a resource added after codesign invalidates the signature.
 	cp bundle/claude.png bundle/openai.png "$(BUNDLE)/Resources/"
@@ -71,11 +71,8 @@ bundle: build
 cert:
 	bash bundle/make-dev-cert.sh
 
-# killall matches the executable name, which differs per identity ($(EXEC)), so restarting the
-# development build never kills a running release TabT.
 run: bundle
-	-killall $(EXEC) 2>/dev/null || true   # 干掉旧实例,否则 open 只会把它前置、不加载新二进制
-	open "$(APP)"
+	open -n "$(APP)"
 
 release:
 	$(MAKE) APP_NAME=TabT BUNDLE_ID=dev.local.tabt CONFIG_DIR=.tabt EXEC=tabt bundle

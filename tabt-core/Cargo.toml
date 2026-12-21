@@ -1,8 +1,12 @@
 [package]
 name = "tabt-core"
-version = "0.4.5"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 
 # 刻意保持零依赖:这一层是纯逻辑,任何平台都能 cargo test
+[features]
+transfer = ["dep:serde"]
+
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }

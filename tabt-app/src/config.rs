@@ -61,7 +61,8 @@
 //! cannot silently repoint an existing config (the same reason `style` is a theme name).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::settings::{CursorShape, NewTabDir};
 
@@ -114,6 +115,8 @@ pub struct Settings {
     // a key this build does not know is dropped, and a shown key the list does not mention is
     // appended (see `toolbar::layout`).
     pub toolbar_order: Vec<String>,
+    /// One-based position in sidebar order. Zero restores an empty selection.
+    pub selected_tab: Option<usize>,
     pub window_x: Option<f64>,
     pub window_y: Option<f64>,
     pub cursor_shape: CursorShape,
@@ -143,6 +146,7 @@ impl Default for Settings {
             window_h: 0.0,
             toolbar_hidden: Vec::new(),
             toolbar_order: Vec::new(),
+            selected_tab: None,
             window_x: None,
             window_y: None,
             cursor_shape: CursorShape::Block,
@@ -185,10 +189,33 @@ pub fn dir() -> PathBuf {
     p
 }
 
-fn file() -> PathBuf {
-    let mut p = dir();
-    p.push("layout.conf");
-    p
+struct InstanceLayout {
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+// Hold the first free slot for the process lifetime. macOS releases the advisory lock
+// on exit (including a crash), so the next instance can restore that slot's layout.
+fn claim_layout(root: &Path) -> std::io::Result<InstanceLayout> {
+    fs::create_dir_all(root)?;
+    for index in 1u64.. {
+        let stem = if index == 1 { "layout".to_owned() } else { format!("layout-{index}") };
+        let lock = fs::File::options().create(true).truncate(false).write(true)
+            .open(root.join(format!("{stem}.lock")))?;
+        match lock.try_lock() {
+            Ok(()) => return Ok(InstanceLayout { path: root.join(format!("{stem}.conf")), _lock: lock }),
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+fn file() -> Option<&'static Path> {
+    static SLOT: OnceLock<Option<InstanceLayout>> = OnceLock::new();
+    SLOT.get_or_init(|| claim_layout(&dir()).inspect_err(|err| {
+        eprintln!("Cannot reserve a layout file: {err}");
+    }).ok()).as_ref().map(|slot| slot.path.as_path())
 }
 
 /// The theme definitions, in the same directory (see `theme::parse` for the format). Kept in a file
@@ -229,7 +256,7 @@ enum Section {
 
 /// Load the layout; if the file is missing or empty, provide a default group + a single tab.
 pub fn load() -> Layout {
-    parse(&fs::read_to_string(file()).unwrap_or_default())
+    parse(&file().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default())
 }
 
 /// Parse the config text. Every unrecognized line, key, section or value is skipped and leaves the
@@ -303,6 +330,7 @@ pub fn parse(text: &str) -> Layout {
                     s.toolbar_order =
                         value.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect()
                 }
+                "selected_tab" => s.selected_tab = value.parse().ok(),
                 "window_x" => s.window_x = value.parse::<f64>().ok(),
                 "window_y" => s.window_y = value.parse::<f64>().ok(),
                 "window_height" => {
@@ -459,8 +487,12 @@ pub fn sanitize_path(s: &str) -> String {
 
 /// Write the layout back.
 pub fn save(s: &Settings, items: &[SavedItem]) {
-    let _ = fs::create_dir_all(dir());
-    let _ = fs::write(file(), render(s, items));
+    if let Some(path) = file() {
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, render(s, items)).is_ok() {
+            let _ = fs::rename(tmp, path);
+        }
+    }
 }
 
 /// Render the config text: the counterpart of [`parse`], and the whole of the write side.
@@ -506,6 +538,9 @@ fn render(s: &Settings, items: &[SavedItem]) -> String {
     if !s.toolbar_order.is_empty() {
         out.push_str(&format!("toolbar_order = {}\n", s.toolbar_order.join(",")));
     }
+    if let Some(index) = s.selected_tab {
+        out.push_str(&format!("selected_tab = {index}\n"));
+    }
     if let (Some(x), Some(y)) = (s.window_x, s.window_y) {
         out.push_str(&format!("window_x = {}\n", x));
         out.push_str(&format!("window_y = {}\n", y));
@@ -546,6 +581,21 @@ fn render(s: &Settings, items: &[SavedItem]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_instances_restore_separate_layouts() {
+        let root = std::env::temp_dir().join(format!("tabt-slot-test-{}", std::process::id()));
+        let primary = claim_layout(&root).unwrap();
+        let second = claim_layout(&root).unwrap();
+        assert_eq!(primary.path, root.join("layout.conf"));
+        assert_eq!(second.path, root.join("layout-2.conf"));
+        fs::write(&second.path, "second layout").unwrap();
+        drop(second);
+        let reopened = claim_layout(&root).unwrap();
+        assert_eq!(fs::read_to_string(&reopened.path).unwrap(), "second layout");
+        drop((primary, reopened));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// A pinned tab (the user named it); `auto_tab` is the derived-title counterpart.
     fn tab(title: &str, cwd: &str, dot: u8, locked: bool) -> SavedTab {
@@ -692,6 +742,7 @@ mod tests {
             window_h: 800.0,
             toolbar_hidden: vec!["copy".to_string(), "share".to_string()],
             toolbar_order: vec!["clear".to_string(), "space".to_string(), "claude".to_string()],
+            selected_tab: Some(3),
             window_x: Some(-40.0),
             window_y: Some(-120.5),
             cursor_shape: CursorShape::Underline,
@@ -718,6 +769,7 @@ mod tests {
         assert_eq!((g.window_w, g.window_h), (1200.0, 800.0));
         // Negative and fractional on purpose: a display above or left of the main one gives both,
         // and the size fields' "0 means unset" trick would swallow the first of them.
+        assert_eq!(g.selected_tab, Some(3));
         assert_eq!((g.window_x, g.window_y), (Some(-40.0), Some(-120.5)));
         assert_eq!(g.toolbar_hidden, vec!["copy".to_string(), "share".to_string()]);
         assert_eq!(g.toolbar_order, vec!["clear".to_string(), "space".to_string(), "claude".to_string()]);

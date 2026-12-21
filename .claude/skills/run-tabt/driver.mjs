@@ -328,7 +328,10 @@ async function smoke() {
   log(`HOME:   ${HOME}  (isolated; your real ~/${BUILD.configDir} is untouched)`);
   log('');
 
-  const child = launch();
+  setupHome();
+  mkdirSync(dirname(CONF), { recursive: true });
+  writeFileSync(CONF, "[tabs]\ntab = Fixture\n");
+  const child = launch({ fresh: false });
   log(`launched pid ${child.pid}`);
   try {
     const ready = await waitFor(join(PROOF, 'ready.txt'), 20000);
@@ -373,13 +376,14 @@ async function smoke() {
   // wipes $HOME, so seed it unconditionally rather than depending on that ordering.
   mkdirSync(dirname(CONF), { recursive: true });
   writeFileSync(CONF,
-    `[settings]\nstyle = Default\n\n[tabs]\ntab = Restored\ncwd = ${MARKER_CWD}\n`);
+    `[settings]\nstyle = Default\nselected_tab = 2\n\n[tabs]\ntab = Dormant\n[group]\nname = Projects\ntab = Restored\ncwd = ${MARKER_CWD}\ntab = Also dormant\n`);
 
   const child2 = launch({ fresh: false });
   log(`relaunched pid ${child2.pid} against a seeded layout`);
   try {
     const ready2 = await waitFor(join(PROOF, 'ready.txt'), 20000);
     check('restored session started', ready2);
+    check('only the selected restored tab has a shell', ready2 && tabTtys(child2.pid).length === 1);
     const boot2 = read(join(PROOF, 'boot.txt'));
     const want = realpathSync(MARKER_CWD);
     const got = (boot2.match(/cwd=(.*)$/) || [])[1] || '';

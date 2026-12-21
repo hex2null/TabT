@@ -38,6 +38,7 @@ use std::collections::VecDeque;
 
 /// A single screen cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "transfer", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cell {
     pub ch: char,
     pub fg: Color,
@@ -219,14 +220,27 @@ pub fn char_width(ch: char) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "transfer", derive(serde::Serialize, serde::Deserialize))]
 pub enum Color {
     Default,
     Indexed(u8),     // 0-255 palette (0-7 normal, 8-15 bright, 16-255 color cube/grayscale)
     Rgb(u8, u8, u8), // true color
 }
 
+/// OSC 9;4 task progress reported by a terminal application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "transfer", derive(serde::Serialize, serde::Deserialize))]
+pub enum Progress {
+    Clear,
+    Percent(u8),
+    Working,
+    Error,
+    Paused,
+}
+
 /// Parser state (a reduced subset of Williams' VT500 state diagram).
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "transfer", derive(serde::Serialize, serde::Deserialize))]
 enum State {
     Ground,
     Escape,
@@ -240,6 +254,7 @@ enum State {
 }
 
 /// A fixed-size screen grid plus an embedded VT parsing state machine.
+#[cfg_attr(feature = "transfer", derive(serde::Serialize, serde::Deserialize))]
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
@@ -337,6 +352,7 @@ pub struct Grid {
     // Not every 0x07 counts: the byte also terminates an OSC string, and that path consumes it
     // without ever reaching `execute`, so a title report cannot ring the bell.
     bell: bool,
+    progress_event: Option<Progress>,
     // ---- Current working directory reported via OSC 7 (local path parsed from a file:// URL) ----
     cwd: String,
 
@@ -395,6 +411,7 @@ impl Grid {
             esc_intermediate: 0,
             title: String::new(),
             bell: false,
+            progress_event: None,
             cwd: String::new(),
             replies: Vec::new(),
             state: State::Ground,
@@ -544,6 +561,14 @@ impl Grid {
     /// must not be reported twice.
     pub fn take_bell(&mut self) -> bool {
         core::mem::take(&mut self.bell)
+    }
+
+    pub fn clear_title(&mut self) {
+        self.title.clear();
+    }
+
+    pub fn take_progress(&mut self) -> Option<Progress> {
+        self.progress_event.take()
     }
 
     /// Whether the cursor is shown (DECTCEM), for the rendering layer's reference.
@@ -1217,6 +1242,26 @@ impl Grid {
         if let Some((num, text)) = s.split_once(';') {
             if matches!(num, "0" | "1" | "2") {
                 self.title = text.to_string();
+            } else if num == "9" {
+                let (kind, payload) = text.split_once(';').unwrap_or((text, ""));
+                if kind == "4" {
+                    let (state, value) = payload.split_once(';').unwrap_or((payload, ""));
+                    let event = match state {
+                        "0" => Some(Progress::Clear),
+                        "1" => value.parse::<u8>().ok().filter(|v| *v <= 100).map(Progress::Percent),
+                        "2" => Some(Progress::Error),
+                        "3" => Some(Progress::Working),
+                        "4" => Some(Progress::Paused),
+                        _ => None,
+                    };
+                    if event.is_some() {
+                        self.progress_event = event;
+                    }
+                } else if !kind.is_empty() && !kind.bytes().all(|b| b.is_ascii_digit()) {
+                    self.bell = true; // iTerm-style notification
+                }
+            } else if num == "777" && text.starts_with("notify;") {
+                self.bell = true;
             } else if num == "7" {
                 if let Some(rest) = text.strip_prefix("file://") {
                     if let Some(slash) = rest.find('/') {
@@ -2658,6 +2703,26 @@ mod tests {
         g.feed(b"\x1b[1;2r"); // scroll region confined to the first two rows
         g.feed(b"a\r\nb\r\nc\r\nd");
         assert_eq!(g.to_lines(), vec!["c", "d", ""]);
+    }
+
+    #[test]
+    fn agent_progress_and_notifications_are_independent_of_titles() {
+        let mut g = Grid::new(10, 1);
+        g.feed(b"\x1b]0;agent\x07\x1b]9;4;1;");
+        g.feed(b"42\x1b\\\x1b]9;4;1;invalid\x07");
+        assert_eq!(g.take_progress(), Some(Progress::Percent(42)));
+        assert!(!g.take_bell());
+        for (seq, state) in [("3", Progress::Working), ("4;42", Progress::Paused),
+                             ("2", Progress::Error), ("0", Progress::Clear)] {
+            g.feed(format!("\x1b]9;4;{seq}\x07").as_bytes());
+            assert_eq!(g.take_progress(), Some(state));
+            assert_eq!(g.take_progress(), None);
+        }
+        for msg in ["9;approval requested", "777;notify;agent;done"] {
+            g.feed(format!("\x1b]{msg}\x07").as_bytes());
+            assert!(g.take_bell());
+        }
+        assert_eq!(g.title(), "agent");
     }
 
     #[test]

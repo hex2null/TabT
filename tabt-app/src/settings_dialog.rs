@@ -63,12 +63,12 @@ const PANE_TOP: f64 = 20.0;
 const RESET_H: f64 = 40.0;
 
 /// The panes, in order — the segmented switcher's labels and the tab view's items.
-const PANES: [&str; 5] = ["Theme", "Appearance", "Toolbar", "Terminal", "Shell"];
+const PANES: [&str; 6] = ["Theme", "Appearance", "Toolbar", "Terminal", "Shell", "Files"];
 /// The switcher's own strip above the panes.
 const SWITCHER_H: f64 = 34.0;
 /// Sized for the widest label at the segment count — five panes at 340 squeezed
 /// "Appearance" into an ellipsis.
-const SWITCHER_W: f64 = 425.0;
+const SWITCHER_W: f64 = 510.0;
 
 /// A labelled row is a fixed block — label column, gap, control — and the block is *centered* in
 /// the pane rather than pinned to a left margin. The panel's width is set by the Toolbar pane's 1:1
@@ -115,6 +115,9 @@ pub struct DialogIvars {
     window: RefCell<Option<Retained<NSWindow>>>,
     tabs: RefCell<Option<Retained<NSTabView>>>,
     theme_grid: RefCell<Option<Retained<ThemeGrid>>>,
+    last_counts: Cell<Option<(usize, usize, usize)>>,
+    session_counts: RefCell<Option<Retained<NSTextField>>>,
+    markdown_handler: RefCell<Option<Retained<NSButton>>>,
     fam_pop: RefCell<Option<Retained<NSPopUpButton>>>,
     size_slider: RefCell<Option<Retained<NSSlider>>>,
     size_value: RefCell<Option<Retained<NSTextField>>>,
@@ -185,6 +188,11 @@ declare_class!(
             if let Some(e) = self.ivars().toolbar_editor.borrow().as_ref() {
                 e.restore_defaults();
             }
+        }
+
+        #[method(setMarkdownHandler:)]
+        fn set_markdown_handler(&self, sender: &NSButton) {
+            unsafe { crate::documents::tabt_set_markdown_handler(sender) };
         }
 
         #[method(panePicked:)]
@@ -297,6 +305,9 @@ impl SettingsDialog {
             window: RefCell::new(None),
             tabs: RefCell::new(None),
             theme_grid: RefCell::new(None),
+            last_counts: Cell::new(None),
+            session_counts: RefCell::new(None),
+            markdown_handler: RefCell::new(None),
             fam_pop: RefCell::new(None),
             size_slider: RefCell::new(None),
             size_value: RefCell::new(None),
@@ -411,6 +422,7 @@ impl SettingsDialog {
             add_pane(&tabs, PANES[2], self.build_toolbar(pane_w, mtm), mtm);
             add_pane(&tabs, PANES[3], self.build_terminal(pane_w, mtm), mtm);
             add_pane(&tabs, PANES[4], self.build_shell(pane_w, mtm), mtm);
+            add_pane(&tabs, PANES[5], self.build_files(pane_w, mtm), mtm);
             content.addSubview(&tabs);
         }
 
@@ -552,6 +564,14 @@ impl SettingsDialog {
         unsafe { pane.addSubview(&scrollback_pop) };
         *self.ivars().scrollback_items.borrow_mut() = items;
 
+        let y = rows.next();
+        add_label(&pane, "Sessions", y, mtm);
+        let counts = unsafe { NSTextField::labelWithString(&NSString::from_str(""), mtm) };
+        unsafe {
+            counts.setFrame(NSRect::new(NSPoint::new(CTRL_X, y - 1.0), NSSize::new(CTRL_W, 20.0)));
+            pane.addSubview(&counts);
+        }
+        *self.ivars().session_counts.borrow_mut() = Some(counts);
         *self.ivars().cursor_pop.borrow_mut() = Some(cursor_pop);
         *self.ivars().scrollback_pop.borrow_mut() = Some(scrollback_pop);
         pane
@@ -594,6 +614,33 @@ impl SettingsDialog {
             pane.addSubview(&reset);
         }
         *self.ivars().toolbar_editor.borrow_mut() = Some(editor);
+        pane
+    }
+
+    fn build_files(&self, pane_w: f64, mtm: MainThreadMarker) -> Retained<NSView> {
+        let pane = new_pane(pane_w, mtm);
+        let mut rows = Rows::new();
+        let y = rows.next();
+        add_label(&pane, "Markdown", y, mtm);
+        unsafe {
+            let hint = NSTextField::labelWithString(
+                &NSString::from_str("Open all .md and .markdown files with this app in macOS."), mtm,
+            );
+            hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            hint.sizeToFit();
+            hint.setFrameOrigin(NSPoint::new(LABEL_X, rows.next()));
+            pane.addSubview(&hint);
+        }
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Set as Default…"), Some(self), Some(sel!(setMarkdownHandler:)), mtm,
+            )
+        };
+        unsafe {
+            button.setFrame(NSRect::new(NSPoint::new(CTRL_X, y), NSSize::new(CTRL_W, 26.0)));
+            pane.addSubview(&button);
+        }
+        *self.ivars().markdown_handler.borrow_mut() = Some(button);
         pane
     }
 
@@ -724,6 +771,22 @@ impl SettingsDialog {
         }
     }
 
+    pub fn refresh_session_counts(&self) {
+        let counts = self.ivars().session_counts.borrow();
+        let Some(field) = counts.as_ref() else { return };
+        if !field.window().is_some_and(|window| window.isVisible()) || unsafe { field.isHiddenOrHasHiddenAncestor() } {
+            return;
+        }
+        if let Some(ctrl) = self.controller() {
+            let (live, dormant, ended) = ctrl.session_counts();
+            let counts = Some((live, dormant, ended));
+            if self.ivars().last_counts.replace(counts) != counts {
+                let label = format!("{live} started · {dormant} unopened · {ended} ended");
+                unsafe { field.setStringValue(&NSString::from_str(&label)) };
+            }
+        }
+    }
+
     /// Re-read the current settings into the controls.
     fn seed_values(&self) {
         let ctrl = match self.controller() {
@@ -731,6 +794,9 @@ impl SettingsDialog {
             None => return,
         };
         let store = self.ivars();
+        if let Some(button) = store.markdown_handler.borrow().as_ref() {
+            unsafe { crate::documents::tabt_refresh_markdown_handler(button) };
+        }
         if let Some(g) = store.theme_grid.borrow().as_ref() {
             g.set_selected(ctrl.snapshot().style);
         }

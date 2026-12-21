@@ -11,8 +11,34 @@
     <key>CFBundleExecutable</key>        <string>__EXEC__</string>
     <key>CFBundleIconFile</key>          <string>AppIcon</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
-    <key>CFBundleVersion</key>           <string>0.4.5</string>
-    <key>CFBundleShortVersionString</key><string>0.4.5</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Markdown</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array><string>net.daringfireball.markdown</string></array>
+            <key>NSDocumentClass</key><string>TabTMarkdownDocument</string>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Image</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array><string>public.image</string></array>
+            <key>NSDocumentClass</key><string>TabTImageDocument</string>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array><dict>
+        <key>UTTypeIdentifier</key><string>net.daringfireball.markdown</string>
+        <key>UTTypeConformsTo</key><array><string>public.plain-text</string></array>
+        <key>UTTypeDescription</key><string>Markdown</string>
+        <key>UTTypeTagSpecification</key><dict>
+            <key>public.filename-extension</key><array><string>md</string><string>markdown</string></array>
+        </dict>
+    </dict></array>
+    <key>CFBundleVersion</key>           <string>0.5.0</string>
+    <key>CFBundleShortVersionString</key><string>0.5.0</string>
     <!-- Shown by the standard About panel under the version; the repository link lives next to it
          in Resources/Credits.rtf. -->
     <key>NSHumanReadableCopyright</key>  <string>MIT License · Copyright © 2026 hex2null</string>

@@ -6,6 +6,8 @@
 //! the main thread); the sidebar and TermView call back into it via a raw pointer -- as long as it is
 //! alive (main holds the `Rc` until app.run ends), the pointer stays valid.
 
+mod transfer;
+
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::unix::io::RawFd;
@@ -30,7 +32,7 @@ use crate::pty;
 use crate::settings;
 use crate::settings_dialog::SettingsDialog;
 use crate::sidebar::{SidebarView, MAX_SIDEBAR_W, MIN_SIDEBAR_W, SIDEBAR_W};
-use crate::theme;
+use crate::{documents, theme};
 use crate::toggle::{StripButton, TOGGLE_W};
 use crate::toolbar::Toolbar;
 use crate::view::{self, TermView};
@@ -66,7 +68,7 @@ const BLINK_MS: u64 = 530;
 /// Sampled on a timer rather than computed on demand: `Running` comes from a `tcgetpgrp` syscall,
 /// and the sidebar redraws far too often — once per hovered row, once per keystroke that changes a
 /// title — to afford one per tab per frame.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SessionState {
     /// A foreground job other than the shell itself owns the terminal — a build, an editor, ssh.
     Running,
@@ -95,6 +97,8 @@ struct Tab {
     /// Last title the shell reported via OSC 0/1/2, already sanitized; empty when it has reported
     /// none, which is the common case — a stock zsh on macOS never sets one.
     osc_title: String,
+    title_job: Option<libc::pid_t>,
+    progress: Option<(libc::pid_t, tabt_core::Progress)>,
     dot: u8,      // tab color index (0 = default/auto; 1..=8 = a slot of the theme's palette, see sidebar::dot_colors)
     locked: bool, // locked tabs are protected from being closed by the user (⌘W / the tab menu)
     view: Retained<TermView>,
@@ -136,6 +140,27 @@ impl Tab {
         } else {
             live
         }
+    }
+
+    fn live_title(&self) -> String {
+        let name = self.display_title();
+        let mut label = if self.pinned && self.title_job.is_some() && !self.osc_title.is_empty() && self.osc_title != name {
+            format!("{} · {name}", self.osc_title)
+        } else {
+            name
+        };
+        if let Some((_, progress)) = self.progress {
+            use tabt_core::Progress;
+            let prefix = match progress {
+                Progress::Percent(value) => format!("{value}%"),
+                Progress::Working => "Working".into(),
+                Progress::Error => "Error".into(),
+                Progress::Paused => "Paused".into(),
+                Progress::Clear => return label,
+            };
+            label = format!("{prefix} · {label}");
+        }
+        label
     }
 
     /// The name to show for this tab.
@@ -363,6 +388,7 @@ pub enum DropAt {
 /// One tab, as the sidebar sees it. A struct rather than the tuple this used to be: the sidebar
 /// needs to report what a session is actually doing, not just name it, and that is more fields than
 /// a tuple can carry legibly.
+#[derive(Clone)]
 pub struct TabSnap {
     pub id: u64,
     pub title: String,
@@ -438,6 +464,10 @@ pub struct AppController {
     // selection actually moves, so repeatedly selecting the same tab cannot make it point at itself
     // and turn the shortcut into a no-op.
     prev_active: Cell<Option<u64>>,
+    // Documents share selection and rendering with sessions, but never own a PTY.
+    documents: RefCell<Vec<TabSnap>>,
+    active_document: Cell<Option<u64>>,
+    workspace_height: Cell<f64>,
     animating: Cell<bool>, // a collapse/expand is in flight: frame changes animate instead of snapping
     settings_dialog: RefCell<Option<Retained<SettingsDialog>>>, // lazily built settings panel
     blink_timer: RefCell<Option<view::TimerToken>>, // running only while the cursor blinks
@@ -508,6 +538,9 @@ impl AppController {
             light_x0: Cell::new(None),
             saved_origin: Cell::new(None),
             prev_active: Cell::new(None),
+            documents: RefCell::new(Vec::new()),
+            active_document: Cell::new(None),
+            workspace_height: Cell::new(0.0),
             animating: Cell::new(false),
             settings_dialog: RefCell::new(None),
             blink_timer: RefCell::new(None),
@@ -725,6 +758,7 @@ impl AppController {
         // `drawRect:`.
         card::apply_theme(&self.card);
         self.toolbar.apply_theme();
+        crate::documents::sync_theme();
         // The settings panel may be open on the Toolbar pane, whose band preview is painted in the
         // theme's colors — it is a `drawRect:` view, but nothing else invalidates it from here.
         if let Some(d) = self.settings_dialog.borrow().as_ref() {
@@ -767,13 +801,16 @@ impl AppController {
         let (fw, fh) = (full.size.width, full.size.height);
         let w = self.sidebar_w.get();
         let right = self.sidebar_right.get();
-        // Everything below the toolbar band shares this height; the band itself spans the window.
+        // The host includes the title bar. When grouped, the sidebar and its
+        // divider start below the window-wide workspace strip.
+        let sidebar_top = if self.workspace_height.get() > 0.0 { self.content_offset() } else { 0.0 };
+        let sidebar_height = (fh - sidebar_top).max(0.0);
         let mk = |x: f64, width: f64| NSRect::new(NSPoint::new(x, 0.0), NSSize::new(width, fh));
         // The card floats: inset from the window edges on its three outer sides, and separated from
         // the terminal by CARD_GAP. The terminal itself still runs to the window edge.
         let card = NSRect::new(
             NSPoint::new(if right { fw - CARD_INSET - w } else { CARD_INSET }, CARD_INSET),
-            NSSize::new(w, (fh - 2.0 * CARD_INSET).max(0.0)),
+            NSSize::new(w, (sidebar_height - 2.0 * CARD_INSET).max(0.0)),
         );
         // Collapsed, the card is parked past the window edge it docks to rather than hidden: an
         // off-screen frame is what `toggle_sidebar` slides it to and from, and the window clips it
@@ -807,7 +844,7 @@ impl AppController {
                 }
                 self.divider.setFrame(NSRect::new(
                     NSPoint::new(seam - DIVIDER_W / 2.0, 0.0),
-                    NSSize::new(DIVIDER_W, fh),
+                    NSSize::new(DIVIDER_W, sidebar_height),
                 ));
             }
             // The band the toolbar's items sit on spans the terminal, and its height is the
@@ -841,7 +878,8 @@ impl AppController {
             // Snapped to whole points. The buttons' content is a hairline symbol, and `draw_symbol`
             // can only align it within the view's own coordinates — a frame at a half point moves
             // the whole grid with it and every stroke goes back to straddling two pixels.
-            let y = (fh - cy - th / 2.0).round();
+            let strip_center = if sidebar_top > 0.0 { (HEADER_H + CARD_INSET) / 2.0 } else { cy };
+            let y = (sidebar_height - strip_center - th / 2.0).round();
             for (btn, x) in [(&self.search_btn, sx), (&self.toggle_btn, tx)] {
                 self.set_frame_maybe_animated(
                     btn,
@@ -925,7 +963,8 @@ impl AppController {
             let m = self.model.borrow();
             m.active
                 .and_then(|a| m.tabs.iter().find(|t| t.id == a))
-                .map(Tab::display_title)
+                .map(Tab::live_title)
+                .or_else(|| self.document_label(false))
                 .unwrap_or_else(|| crate::branding::APP_NAME.to_string())
         };
         // Bail out when nothing changed. This is now on the path of every OSC report, so a shell
@@ -962,7 +1001,7 @@ impl AppController {
                 let shell = t.shell.rsplit('/').next().unwrap_or(&t.shell);
                 format!("{} · {}", home_relative(&t.cwd()), shell)
             }
-            None => String::new(),
+            None => self.document_label(true).unwrap_or_default(),
         };
         drop(m);
         self.header.set_meta(&meta);
@@ -976,8 +1015,8 @@ impl AppController {
         let idx = theme::index_of(&cfg.style);
         self.style.set(idx);
         theme::set(theme::by_index(idx));
-        self.sync_window_chrome();
         settings::set(&cfg.font_family, cfg.font_size);
+        self.sync_window_chrome();
         // The sidebar width/position must be set before spawning tabs and computing host dimensions.
         self.sidebar_w.set(cfg.sidebar_w.clamp(MIN_SIDEBAR_W, MAX_SIDEBAR_W));
         self.sidebar_right.set(cfg.sidebar_right);
@@ -1041,8 +1080,14 @@ impl AppController {
                 }
             }
         }
-        let first = self.model.borrow().tabs.first().map(|t| t.id);
-        match first {
+        let restored = {
+            let m = self.model.borrow();
+            match cfg.selected_tab {
+                Some(0) => None,
+                index => m.tabs.get(index.unwrap_or(1) - 1).or_else(|| m.tabs.first()).map(|t| t.id),
+            }
+        };
+        match restored {
             // Starts this one session, and only this one: everything else stays dormant until it is
             // selected.
             Some(id) => self.select(id),
@@ -1071,7 +1116,7 @@ impl AppController {
     fn dims(&self) -> (usize, usize) {
         let b = self.host.bounds();
         let w = b.size.width - 2.0 * settings::pad();
-        let h = b.size.height - self.band_h() - 2.0 * settings::pad();
+        let h = b.size.height - self.content_offset() - 2.0 * settings::pad();
         let cols = ((w / settings::cell_w()).floor() as i64).max(1) as usize;
         let rows = ((h / settings::line_h()).floor() as i64).max(1) as usize;
         (cols, rows)
@@ -1118,7 +1163,8 @@ impl AppController {
             m.next_id += 1;
             id
         };
-        let (cols, rows) = self.dims();
+        // A restored row needs no screen buffer until restart supplies its real dimensions.
+        let (cols, rows) = if session.is_some() { self.dims() } else { (1, 1) };
         // A dormant tab's view is built on fd -1. Every write path already guards on that (see
         // `TermView::send`), so nothing typed into it can reach a shell that does not exist; the fd
         // is swapped in by `TermView::restart` when the session finally starts.
@@ -1141,6 +1187,8 @@ impl AppController {
             title,
             pinned,
             osc_title: String::new(),
+            title_job: None,
+            progress: None,
             dot,
             locked,
             view: v,
@@ -1178,14 +1226,87 @@ impl AppController {
         id
     }
 
+    pub fn connect_documents(&self) {
+        let owner = (self as *const Self).cast();
+        unsafe {
+            documents::tabt_set_terminal_window(&self.window, owner);
+            documents::tabt_start_workspaces(&self.window, owner);
+            transfer::tabt_start_transfers(&self.sidebar, owner);
+        }
+    }
+
+    fn content_offset(&self) -> f64 { self.band_h() + self.workspace_height.get() }
+
+    fn document_label(&self, path: bool) -> Option<String> {
+        let id = self.active_document.get()?;
+        self.documents.borrow().iter().find(|d| d.id == id)
+            .map(|d| if path { "Markdown".to_string() } else { d.title.clone() })
+    }
+
+    pub fn document_changed(&self, id: u64, title: String, path: String, activate: bool) {
+        {
+            let mut docs = self.documents.borrow_mut();
+            if let Some(doc) = docs.iter_mut().find(|d| d.id == id) {
+                doc.title = title;
+                doc.cwd = path;
+            } else if activate {
+                docs.push(TabSnap { id, title, cwd: path, dot: 0, locked: false,
+                    state: SessionState::Idle, activity: false, bell: false });
+            }
+        }
+        if activate {
+            if self.collapsed.get() { self.toggle_sidebar(); }
+            self.select(id);
+            self.sidebar.reveal_active_row();
+        } else {
+            self.refresh_sidebar();
+            self.update_title();
+            self.update_header();
+        }
+    }
+
+    pub fn document_closed(&self, id: u64) {
+        self.documents.borrow_mut().retain(|d| d.id != id);
+        if self.active_document.get() == Some(id) {
+            self.active_document.set(None);
+            let docs = self.documents.borrow();
+            let m = self.model.borrow();
+            let next = self.prev_active.get().filter(|a| docs.iter().any(|d| d.id == *a)
+                || m.tabs.iter().any(|t| t.id == *a))
+                .or_else(|| docs.last().map(|d| d.id))
+                .or_else(|| m.tabs.last().map(|t| t.id));
+            drop(m);
+            drop(docs);
+            if let Some(next) = next { self.select(next); } else { self.went_empty(); }
+        }
+        self.refresh_sidebar();
+    }
+
     pub fn select(&self, id: u64) {
+        let previous = self.active_document.get().or(self.model.borrow().active);
+        if documents::is_document(id) {
+            if !self.documents.borrow().iter().any(|d| d.id == id) { return; }
+            if previous != Some(id) { self.prev_active.set(previous); }
+            self.model.borrow_mut().active = None;
+            self.active_document.set(Some(id));
+            unsafe {
+                self.placeholder.removeFromSuperview();
+                for tab in &self.model.borrow().tabs { tab.view.removeFromSuperview(); }
+                documents::tabt_show_document(id, &self.host, self.content_offset());
+            }
+            self.refresh_sidebar();
+            self.update_title();
+            self.update_header();
+            return;
+        }
+
         {
             let mut m = self.model.borrow_mut();
             if !m.tabs.iter().any(|t| t.id == id) {
                 return;
             }
             if m.active != Some(id) {
-                self.prev_active.set(m.active);
+                self.prev_active.set(previous);
             }
             m.active = Some(id);
             // Looking at a session is what "seen" means, so its marks clear here. `last_seq` is
@@ -1212,6 +1333,7 @@ impl AppController {
         // `refresh_sidebar`/`update_header`, which take it again — under `panic = "abort"` a RefCell
         // clash here is the whole app, at launch. Before `layout_active`, so the view is sized and
         // `TIOCSWINSZ` reaches a shell that already exists.
+        if self.active_document.take().is_some() { unsafe { documents::tabt_hide_document() }; }
         self.start_tab_session(id);
         self.layout_active();
         self.refresh_sidebar();
@@ -1227,7 +1349,7 @@ impl AppController {
     /// session" would be worse than the no-op.
     pub fn select_recent_tab(&self) {
         let Some(prev) = self.prev_active.get() else { return };
-        if self.model.borrow().tabs.iter().any(|t| t.id == prev) {
+        if documents::is_document(prev) || self.model.borrow().tabs.iter().any(|t| t.id == prev) {
             self.select(prev);
         }
     }
@@ -1276,7 +1398,7 @@ impl AppController {
         let hb = self.host.bounds();
         let bounds = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(hb.size.width, (hb.size.height - self.band_h()).max(0.0)),
+            NSSize::new(hb.size.width, (hb.size.height - self.content_offset()).max(0.0)),
         );
         unsafe { self.placeholder.removeFromSuperview() }; // hide the empty-state view when a session is active
         for t in &m.tabs {
@@ -1301,7 +1423,7 @@ impl AppController {
         let hb = self.host.bounds();
         let frame = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(hb.size.width, (hb.size.height - self.band_h()).max(0.0)),
+            NSSize::new(hb.size.width, (hb.size.height - self.content_offset()).max(0.0)),
         );
         unsafe {
             self.placeholder.setFrame(frame);
@@ -1578,6 +1700,11 @@ impl AppController {
             t.master_fd = -1;
             t.shell_pid = -1; // tcgetpgrp(-1) fails, so has_foreground_job reports false
             t.state = SessionState::Ended;
+            if t.title_job.take().is_some() {
+                t.osc_title.clear();
+                t.view.clear_title();
+            }
+            t.progress = None;
             // The view keeps its own copy of both facts, and this is the one path that can reach
             // here without it already knowing: a shell that exits on its own comes through
             // `TermView::mark_ended`, which sets the flag before calling this, but `restart_active_tab`
@@ -1592,6 +1719,7 @@ impl AppController {
         // The header has to be told here too. Setting the state directly is exactly what stops the
         // sampler noticing a change, so leaving it to that would leave the meta line stale forever.
         self.refresh_sidebar();
+        self.update_title();
         self.update_header();
     }
 
@@ -1684,6 +1812,10 @@ impl AppController {
     /// If the shell has a foreground job (not just an idle prompt), confirm first — closing tears
     /// down the PTY, which kills that job with no chance to save work.
     pub fn close_tab_user(&self, id: u64) {
+        if documents::is_document(id) {
+            unsafe { documents::tabt_close_markdown(id) };
+            return;
+        }
         // A locked tab is protected from user-initiated close: silently ignore. The user must
         // unlock it first (via the tab menu). The shell exiting on its own still closes it.
         if self.is_tab_locked(id) {
@@ -1725,6 +1857,12 @@ impl AppController {
     /// deleting the last group). Keep the app open with the empty-state placeholder rather than
     /// quitting — only a further close/delete with nothing at all left should quit.
     fn went_empty(&self) {
+        if let Some(id) = self.documents.borrow().last().map(|d| d.id) {
+            if self.active_document.get().is_none() { self.select(id); }
+            self.refresh_sidebar();
+            self.save();
+            return;
+        }
         self.show_placeholder();
         self.update_title();
         // Paired with the title, for the reason `deselect` pairs them: `teardown_tab` has already
@@ -1770,7 +1908,11 @@ impl AppController {
             };
             // Sanitized here, at the boundary: past this point the title is stored, drawn, and
             // written to layout.conf, and it arrived from whatever is on the far end of the PTY.
-            t.osc_title = config::sanitize_label(&t.view.title());
+            let title = config::sanitize_label(&t.view.title());
+            if title != t.osc_title {
+                t.title_job = pty::foreground_job(t.master_fd, t.shell_pid);
+                t.osc_title = title;
+            }
         }
         self.refresh_sidebar();
         self.update_title(); // the active tab's name may have just changed under the window title
@@ -1879,7 +2021,7 @@ impl AppController {
                 .find(|t| t.id == *id)
                 .map(|t| TabSnap {
                     id: t.id,
-                    title: t.display_title(),
+                    title: t.live_title(),
                     dot: t.dot,
                     locked: t.locked,
                     state: t.state,
@@ -1889,7 +2031,7 @@ impl AppController {
                 })
         };
         let mut gi = 0usize;
-        let items = m
+        let mut items: Vec<_> = m
             .items
             .iter()
             .filter_map(|n| match n {
@@ -1904,7 +2046,8 @@ impl AppController {
                 }
             })
             .collect();
-        Snapshot { items, active: m.active, style: self.style.get() }
+        items.extend(self.documents.borrow().iter().cloned().map(ItemSnap::Tab));
+        Snapshot { items, active: self.active_document.get().or(m.active), style: self.style.get() }
     }
 
     /// Switch the global color theme: immediately redraw the current terminal and sidebar, and persist.
@@ -1950,6 +2093,13 @@ impl AppController {
         self.save();
     }
 
+    pub fn session_counts(&self) -> (usize, usize, usize) {
+        let m = self.model.borrow();
+        let live = m.tabs.iter().filter(|t| t.master_fd >= 0).count();
+        let dormant = m.tabs.iter().filter(|t| t.state == SessionState::Dormant).count();
+        (live, dormant, m.tabs.len() - live - dormant)
+    }
+
     /// Create the blink timer when blinking is on and it isn't running, cancel it when it is off.
     ///
     /// One timer for the whole app, owned here rather than per tab: only the active view is
@@ -1984,7 +2134,7 @@ impl AppController {
                 // without this, every restored tab would relabel itself `Ended` 800ms after launch —
                 // dimmed in the sidebar, "session ended" in the header — which is the whole feature
                 // undone by the one code path that never looks at how a session came to have no fd.
-                if t.state == SessionState::Dormant {
+                if matches!(t.state, SessionState::Dormant | SessionState::Ended) {
                     continue;
                 }
                 // Unseen output and an unseen bell, both only for a tab you are not looking at —
@@ -1999,9 +2149,25 @@ impl AppController {
                 }
                 // An ended session costs nothing to classify: `end_tab_session` closes the fd and
                 // sets shell_pid to -1, so there is no syscall left to make.
+                let job = pty::foreground_job(t.master_fd, t.shell_pid);
+                if t.title_job.is_some() && t.title_job != job {
+                    t.title_job = None;
+                    t.osc_title.clear();
+                    t.view.clear_title();
+                    changed = true;
+                }
+                let progress = match t.view.take_progress() {
+                    Some(tabt_core::Progress::Clear) => None,
+                    Some(value) => job.map(|pid| (pid, value)),
+                    None => t.progress.filter(|(pid, _)| Some(*pid) == job),
+                };
+                if progress != t.progress {
+                    t.progress = progress;
+                    changed = true;
+                }
                 let now = if t.master_fd < 0 {
                     SessionState::Ended
-                } else if pty::has_foreground_job(t.master_fd, t.shell_pid) {
+                } else if job.is_some() {
                     SessionState::Running
                 } else {
                     SessionState::Idle
@@ -2031,8 +2197,12 @@ impl AppController {
             changed
         }; // the model borrow ends here — refresh_sidebar borrows it again, and under
            // `panic = "abort"` a RefCell clash is the whole process, not one bad tab.
+        if let Some(dialog) = self.settings_dialog.borrow().as_ref() {
+            dialog.refresh_session_counts();
+        }
         if changed {
             self.refresh_sidebar();
+            self.update_title();
             self.update_header(); // the active session may have just started or finished a job
         }
     }
@@ -2145,9 +2315,11 @@ impl AppController {
 
     /// After a font change: reflow each tab's grid per the new metrics, and notify each PTY.
     fn reflow_all(&self) {
+        crate::documents::sync_theme();
         let (cols, rows) = self.dims();
         let m = self.model.borrow();
         for tab in &m.tabs {
+            if tab.state == SessionState::Dormant { continue; }
             tab.view.resize_grid(cols, rows);
             let ws = libc::winsize { ws_row: rows as u16, ws_col: cols as u16, ws_xpixel: 0, ws_ypixel: 0 };
             unsafe { libc::ioctl(tab.master_fd, libc::TIOCSWINSZ, &ws) };
@@ -2161,6 +2333,10 @@ impl AppController {
 
     /// Hand keyboard focus back to the current active terminal (used when exiting sidebar search).
     pub fn focus_terminal(&self) {
+        if self.active_document.get().is_some() {
+            unsafe { documents::tabt_focus_document() };
+            return;
+        }
         let m = self.model.borrow();
         if let Some(a) = m.active {
             if let Some(tab) = m.tabs.iter().find(|t| t.id == a) {
@@ -2213,13 +2389,13 @@ impl AppController {
     /// ⌘W: close the active tab but keep the app running even if it was the last one.
     /// Only when there are no tabs at all does ⌘W quit the app.
     pub fn close_active_tab(&self) {
-        let a = self.model.borrow().active;
+        let a = self.active_document.get().or(self.model.borrow().active);
         match a {
             Some(a) => self.close_tab_user(a),
             // Nothing selected: quit only from the genuine empty state. With sessions still open
             // (the user just deselected the active tab) ⌘W has no tab to close — do nothing rather
             // than tear down the whole app.
-            None if self.model.borrow().tabs.is_empty() => unsafe {
+            None if self.model.borrow().tabs.is_empty() && self.documents.borrow().is_empty() => unsafe {
                 NSApplication::sharedApplication(self.mtm).terminate(None)
             },
             None => {}
@@ -2459,6 +2635,10 @@ impl AppController {
                 }
             }
         }
+        let selected_tab = m.active.and_then(|id| m.items.iter().flat_map(|node| match node {
+            Node::Tab(id) => std::slice::from_ref(id),
+            Node::Group(group) => group.tabs.as_slice(),
+        }).position(|candidate| *candidate == id)).map_or(0, |index| index + 1);
         drop(m);
         let (window_w, window_h) = self.window_size();
         // Read at save time rather than tracked as the window moves: `windowDidMove:` fires per
@@ -2474,6 +2654,7 @@ impl AppController {
                 sidebar_right: self.sidebar_right.get(),
                 window_w,
                 window_h,
+                selected_tab: Some(selected_tab),
                 window_x: Some(origin.x),
                 window_y: Some(origin.y),
                 cursor_shape: settings::cursor_shape(),
@@ -2629,5 +2810,19 @@ mod tests {
         assert_eq!(m.order(), vec![1, 2, 3, 4]);
         assert_eq!(m.group_of(3), Some(0));
         assert_eq!(m.group_of(4), None);
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn tabt_workspace_height(owner: *const AppController, height: f64) {
+    let controller = &*owner;
+    controller.workspace_height.set(height);
+    controller.relayout();
+    if let Some(id) = controller.active_document.get() {
+        documents::tabt_show_document(id, &controller.host, controller.content_offset());
+    } else if controller.has_active_session() {
+        controller.layout_active();
+    } else {
+        controller.show_placeholder();
     }
 }
