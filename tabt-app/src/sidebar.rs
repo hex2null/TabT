@@ -1,7 +1,7 @@
 //! Sidebar: self-drawn group + tab list.
 //!
 //! A custom NSView that draws group titles and tab rows itself, and handles clicks and drags itself:
-//!   - two buttons at the top: "＋ New Terminal" and "＋ New Group";
+//!   - two fixed action rows for creating sessions and groups;
 //!   - one ordered list of sessions and groups: a group has a title row with its tabs listed
 //!     indented below, and a session that belongs to no group sits in the same list beside it.
 //!     Click a tab to switch; drag a tab to reorder it or move it between groups, and drag a group
@@ -17,14 +17,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSCompositingOperation, NSImage,
     NSColor, NSEvent, NSEventModifierFlags, NSFont, NSFontWeightSemibold,
     NSGraphicsContext, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
     NSRectClip, NSRectFill, NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
-use objc2_foundation::{MainThreadMarker, NSData, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSZeroRect};
+use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
-use crate::app::{AppController, DropAt, ItemSnap, SessionState, Snapshot, TabSnap, TopItem};
+use crate::app::{AppController, DropAt, ItemSnap, Snapshot, TabSnap, TopItem};
+use crate::agent::Status;
 use crate::card::CARD_INSET;
 use crate::config;
 use crate::header::HEADER_H;
@@ -38,8 +38,6 @@ pub const MIN_SIDEBAR_W: f64 = 200.0;
 pub const MAX_SIDEBAR_W: f64 = 480.0;
 const ROW_H: f64 = 32.0; // session/settings row (per design spec)
 const SECTION_H: f64 = 24.0; // the "Sessions" label above the list
-const BTN_H: f64 = 28.0; // action button row — the search box's height, so the two chips at the
-                         // top of the card read as one size rather than nearly one
 const SEARCH_H: f64 = 28.0;
 /// Room reserved inside the search box's right edge for the "esc" hint, so a long query scrolls
 /// under its own clip rather than under the badge.
@@ -54,15 +52,7 @@ const PAD: f64 = 14.0; // content left inset
 /// edge already sits CARD_INSET below the window's, so this is that much shorter than HEADER_H.
 const TOP_INSET: f64 = HEADER_H - CARD_INSET;
 const HPAD: f64 = 10.0; // row background (selected/hover/search box) inset from the sidebar's left and right edges
-const ACTIONS_GAP: f64 = 8.0; // between the two buttons of the "Terminal"/"Group" row
-/// Width of the "Group" button. It is icon-only, so it is square on `BTN_H` rather than taking half
-/// the row: the two are not peers — a new terminal is what that row is mostly for, and a group is the
-/// occasional one — and the label it dropped is width "Terminal" can use.
-const ACTIONS_ICON_W: f64 = BTN_H;
-/// The "chip" fill shared by the search box, the two action buttons and the selected session row,
-/// so a selected session and a button read as the same surface. `CHIP_HOVER` is the same chip under
-/// the pointer. `ROW_HOVER` is every *list* row's hover wash — one step below the chip, so hovering
-/// a group title or an unselected session never paints it exactly like the selected row.
+/// Selected sessions and the search box have a stronger fill than hovered list rows.
 const CHIP_BG: f64 = 0.06;
 const CHIP_HOVER: f64 = 0.10;
 const ROW_HOVER: f64 = 0.04;
@@ -188,12 +178,49 @@ pub fn dot_colors() -> [(&'static str, (f64, f64, f64)); 9] {
     ]
 }
 
+#[derive(Clone, Copy)]
+pub enum Navigation {
+    Previous,
+    Next,
+    Attention,
+    Number(usize),
+}
+
+fn destination(snap: &Snapshot, query: &str, action: Navigation) -> Option<u64> {
+    // Include collapsed groups, whose alerts would otherwise be unreachable.
+    let tabs: Vec<_> = snap.items.iter().flat_map(|item| match item {
+        ItemSnap::Tab(tab) => std::slice::from_ref(tab),
+        ItemSnap::Group(group) => group.tabs.as_slice(),
+    }).filter(|tab| SidebarView::matches(tab, query)).collect();
+    let active = snap.active;
+    let n = tabs.len();
+    if n == 0 { return None; }
+    let current = tabs.iter().position(|t| Some(t.id) == active);
+    let next = current.map_or(0, |i| (i + 1) % n);
+    let index = match action {
+        Navigation::Number(number) => number.checked_sub(1)?,
+        Navigation::Next => next,
+        Navigation::Previous => (current.unwrap_or(0) + n - 1) % n,
+        Navigation::Attention => {
+            // Prefer requests for input and notifications to ordinary unread output.
+            let mut unread = None;
+            for offset in 0..n {
+                let tab = tabs[(next + offset) % n];
+                if Some(tab.id) == active { continue; }
+                if tab.bell || tab.state.attention() { return Some(tab.id); }
+                if tab.activity && unread.is_none() { unread = Some(tab.id); }
+            }
+            return unread;
+        }
+    };
+    tabs.get(index).map(|tab| tab.id)
+}
+
 /// Target hit by a single press (Copy, so it fits in a Cell).
 #[derive(Clone, Copy, PartialEq)]
 enum Press {
     None,
     Search,
-    Actions, // the row holding the side-by-side "Terminal" and "Group" buttons
     NewTab,
     NewGroup,
     Group(usize),
@@ -205,17 +232,10 @@ enum Press {
     StyleMenu,        // bottom style row; click to pop up the color scheme menu
 }
 
-/// What the pointer is over, as far as *drawing* is concerned.
-///
-/// AppKit delivers mouse motion per pixel, but the sidebar's appearance depends only on which row
-/// the cursor is in — plus, on the dual-button row, which half of it. Comparing this between two
-/// motion events is what keeps a mouse sweep from repainting the whole card (and re-running
-/// `snapshot()`, which clones every title) once per pixel.
-#[derive(Clone, Copy, PartialEq)]
-struct HoverKey {
-    row: Press,
-    half: u8, // dual-button row only: 0 = "Terminal" (left), 1 = "Group" (right)
-}
+const ACTION_ROWS: [(Press, &str); 2] = [
+    (Press::NewTab, "新建会话"),
+    (Press::NewGroup, "新建分组"),
+];
 
 /// One top-level item's vertical span in the drawn list: the item itself, its first row's top and
 /// its last visible row's bottom. A group covers its title and — while it is open — the sessions
@@ -245,7 +265,7 @@ struct Row {
     selected: bool,
     collapsed: bool, // only meaningful for group rows: collapsed state
     dot: u8,         // tab rows: status-dot color index (0 = default/auto)
-    state: SessionState, // tab rows: what the session is doing (drives the dot's form)
+    state: Status, // tab rows: what the session is doing (drives the dot's form)
     activity: bool,      // tab rows: unseen output (brightens the label)
     bell: bool,          // tab rows: unseen BEL (shows a bell glyph)
     /// Group rows: how many sessions the group is hiding. 0 when it is expanded — the rows are
@@ -269,7 +289,7 @@ pub struct SidebarIvars {
     hover_x: Cell<f64>,
     hover_y: Cell<f64>,
     hovering: Cell<bool>,
-    hover_key: Cell<HoverKey>, // what the last motion event resolved to; see HoverKey
+    hover_key: Cell<Press>, // last hovered row
     /// The vertical bands of the rows `render` last drew, in its own order: `(top, height, kind)`.
     /// Written once per redraw and read by the hover hit test, which runs per *motion event* — see
     /// [`SidebarView::row_at_cached`] for why the two cannot be the same code path.
@@ -350,6 +370,17 @@ declare_class!(
             self.on_down(event);
         }
 
+        #[method(otherMouseDown:)]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            if unsafe { event.buttonNumber() } != 2 { return; }
+            let Some(ctrl) = self.controller() else { return };
+            let p = self.convertPoint_fromView(unsafe { event.locationInWindow() }, None);
+            let hit = self.row_at(&ctrl.snapshot(), p.y, &self.ivars().query.borrow());
+            if let Press::Tab(id, _) = hit {
+                ctrl.close_tab_user(id);
+            }
+        }
+
         #[method(mouseDragged:)]
         fn mouse_dragged(&self, event: &NSEvent) {
             self.on_drag(event);
@@ -407,7 +438,7 @@ declare_class!(
             self.ivars().hovering.set(false);
             // Forget the cached row, or re-entering onto the same one would look unchanged and skip
             // the redraw that has to bring its hover wash back.
-            self.ivars().hover_key.set(HoverKey { row: Press::None, half: 0 });
+            self.ivars().hover_key.set(Press::None);
             unsafe { self.setNeedsDisplay(true) };
         }
 
@@ -531,7 +562,7 @@ impl SidebarView {
             hover_x: Cell::new(-1.0),
             hover_y: Cell::new(-1.0),
             hovering: Cell::new(false),
-            hover_key: Cell::new(HoverKey { row: Press::None, half: 0 }),
+            hover_key: Cell::new(Press::None),
             tracking_added: Cell::new(false),
             query: RefCell::new(String::new()),
             searching: Cell::new(false),
@@ -563,30 +594,17 @@ impl SidebarView {
         }
     }
 
-    /// y coordinate within the view (already a flipped coordinate system, origin at top-left).
-    /// Record the hover point (x/y) and request a redraw — but only when the pointer actually
-    /// moved onto something else, since nothing about the drawing changes within a row (see
-    /// [`HoverKey`]). The point itself is always stored: `draw_actions` and `open_context_menu`
-    /// read the raw x/y, and the cache has to keep following the pointer across skipped frames.
+    /// Track the pointer for context menus, but repaint only when the hovered row changes.
     fn set_hover(&self, event: &NSEvent) {
         let p = self.convertPoint_fromView(unsafe { event.locationInWindow() }, None);
         self.ivars().hover_x.set(p.x);
         self.ivars().hover_y.set(p.y);
         let entered = !self.ivars().hovering.replace(true); // the overlay scrollbar appears on entry
-        let key = self.hover_key_at(p.x, p.y);
+        let key = self.row_at_cached(p.y);
         let moved = self.ivars().hover_key.replace(key) != key;
         if entered || moved {
             unsafe { self.setNeedsDisplay(true) };
         }
-    }
-
-    /// Resolve a point to its [`HoverKey`]. Deliberately built on `row_at`, the same hit test a
-    /// press uses: it rejects list rows scrolled out of the visible band, and those are exactly the
-    /// rows `render` clips away — so a hover that lands on one changes nothing on screen.
-    fn hover_key_at(&self, x: f64, y: f64) -> HoverKey {
-        let w = self.bounds().size.width;
-        let row = self.row_at_cached(y);
-        HoverKey { row, half: u8::from(row == Press::Actions && x >= Self::actions_split_x(w)) }
     }
 
     /// The hit test a *motion* event runs: the same rule as [`Self::row_at`], against the bands the
@@ -595,7 +613,7 @@ impl SidebarView {
     /// It has to be the cheap one. AppKit delivers `mouseMoved:` per pixel of travel, and a press
     /// happens once, so what `row_at` does per call — `snapshot()`, which clones every tab's title
     /// and cwd, then `build_rows`, which clones every one of those again into a `Row` — is fine
-    /// there and is a sweep's worth of allocation here. It ran *before* the `HoverKey` comparison
+    /// there and is a sweep's worth of allocation here. It ran *before* the row comparison
     /// that exists to skip the redraw, so the cache saved the painting and paid for the layout
     /// anyway: a fast drag across a window full of sessions cost more than the unconditional
     /// repaint the key was added to avoid.
@@ -635,23 +653,9 @@ impl SidebarView {
         Press::None
     }
 
-    /// The x that separates the dual-button row's two sides. Shared by the press split in
-    /// `on_down`, the hover split in `draw_actions` and the hover key, so the three cannot drift.
-    /// Note it splits the whole row width, not just the buttons: a press in either margin still
-    /// lands on the button beside it, which is what makes the pair feel like one control.
-    fn actions_split_x(w: f64) -> f64 {
-        Self::actions_group_x(w) - ACTIONS_GAP / 2.0
-    }
-
-    /// Left edge of the square "Group" button, which sits at the row's trailing edge.
-    fn actions_group_x(w: f64) -> f64 {
-        w - HPAD - ACTIONS_ICON_W
-    }
-
-    /// Top y of the group/tab list area (below the search box, when there is one, + the two
-    /// buttons). Above this is the fixed area, which does not scroll.
+    /// The action rows stay above the scrollable session list.
     fn list_top(&self) -> f64 {
-        TOP_INSET + self.search_h() + BTN_H + GAP
+        TOP_INSET + self.search_h() + ACTION_ROWS.len() as f64 * ROW_H + GAP
     }
 
     /// What the search box currently costs the layout: nothing at rest, its full row plus the gap
@@ -682,7 +686,7 @@ impl SidebarView {
         q.is_empty() || t.title.to_lowercase().contains(q) || t.cwd.to_lowercase().contains(q)
     }
 
-    /// Build all rows. `scroll` only affects groups/tabs (the list area); search/buttons stay fixed.
+    /// Build all rows. `scroll` only affects groups/tabs (the list area); search and action rows stay fixed.
     /// A list row's `top` is returned directly as a screen coordinate (scroll already subtracted), so hit testing and dragging need no further conversion.
     fn build_rows(&self, snap: &Snapshot, query: &str, scroll: f64) -> Vec<Row> {
         let q = query.to_lowercase();
@@ -696,19 +700,25 @@ impl SidebarView {
         // uses, so a click during the animation lands on whatever is actually under the pointer.
         let slot = self.search_h();
         if slot > 0.0 {
-            rows.push(Row { top: y, h: SEARCH_H * self.reveal(), indent: PAD, label: query.to_string(), kind: Press::Search, selected: false, collapsed: false, dot: 0, locked: false, state: SessionState::Idle, activity: false, bell: false, count: 0 });
+            rows.push(Row { top: y, h: SEARCH_H * self.reveal(), indent: PAD, label: query.to_string(), kind: Press::Search, selected: false, collapsed: false, dot: 0, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
             y += slot;
         }
 
-        // Side-by-side "Terminal" and "Group" buttons, occupying one row.
-        rows.push(Row { top: y, h: BTN_H, indent: PAD, label: String::new(), kind: Press::Actions, selected: false, collapsed: false, dot: 0, locked: false, state: SessionState::Idle, activity: false, bell: false, count: 0 });
-        y += BTN_H + GAP;
+        for (kind, label) in ACTION_ROWS {
+            rows.push(Row {
+                top: y, h: ROW_H, indent: TAB_INDENT, label: label.into(), kind,
+                selected: false, collapsed: false, dot: 0, locked: false,
+                state: Status::Idle, activity: false, bell: false, count: 0,
+            });
+            y += ROW_H;
+        }
+        y += GAP;
 
         // The list's own label. Always drawn, including a search that matches nothing: with groups
         // and loose sessions sharing one ordered list, this is the title of the whole list rather
         // than the header of one half of it — and it stays the anchor a drop can aim at when the
         // list is empty.
-        rows.push(Row { top: y - scroll, h: SECTION_H, indent: PAD, label: "Sessions".to_string(), kind: Press::TabsLabel, selected: false, collapsed: false, dot: 0, locked: false, state: SessionState::Idle, activity: false, bell: false, count: 0 });
+        rows.push(Row { top: y - scroll, h: SECTION_H, indent: PAD, label: "Sessions".to_string(), kind: Press::TabsLabel, selected: false, collapsed: false, dot: 0, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
         y += SECTION_H;
 
         // One walk of the top level, in its own order: a loose session and a group are peers here,
@@ -733,7 +743,10 @@ impl SidebarView {
                     // matches are listed underneath it regardless of collapsed state, so a count there
                     // would contradict what is on screen.
                     let hidden = if g.collapsed && q.is_empty() { g.tabs.len() } else { 0 };
-                    rows.push(Row { top: y - scroll, h: ROW_H, indent: PAD, label: g.name.clone(), kind: Press::Group(g.index), selected: false, collapsed: g.collapsed, dot: 0, locked: false, state: SessionState::Idle, activity: false, bell: false, count: hidden });
+                    rows.push(Row { top: y - scroll, h: ROW_H, indent: PAD, label: g.name.clone(), kind: Press::Group(g.index), selected: false, collapsed: g.collapsed, dot: 0, locked: false, state: Status::Idle,
+                        activity: hidden > 0 && g.tabs.iter().any(|t| t.activity),
+                        bell: hidden > 0 && g.tabs.iter().any(|t| t.bell || t.state.attention()),
+                        count: hidden });
                     y += ROW_H;
                     // Hide tabs when collapsed and not in search state; while searching, always show matches (to make collapsed tabs findable).
                     if g.collapsed && q.is_empty() {
@@ -769,7 +782,7 @@ impl SidebarView {
            
             dot: 0,
             locked: false,
-            state: SessionState::Idle,
+            state: Status::Idle,
             activity: false,
             bell: false,
             count: 0,
@@ -848,7 +861,7 @@ impl SidebarView {
         let hy = self.ivars().hover_y.get();
         let hovered = |row: &Row| hovering && hy >= row.top && hy < row.top + row.h;
 
-        // The fixed area (search box + two buttons + bottom style row) doesn't scroll; draw directly.
+        // The fixed area (search box + action rows + bottom style row) doesn't scroll; draw directly.
         for row in &rows {
             if !matches!(row.kind, Press::Group(_) | Press::Tab(..) | Press::TabsLabel) {
                 self.draw_row(row, w, &query, editing, hovered(row));
@@ -923,14 +936,25 @@ impl SidebarView {
             return;
         }
 
-        // Side-by-side "Terminal" and "Group" buttons.
-        if let Press::Actions = row.kind {
-            self.draw_actions(row, w);
-            return;
-        }
-
         let inset = rect(HPAD, row.top + 1.0, w - 2.0 * HPAD, row.h - 2.0);
         let vmid = |ih: f64| row.top + (row.h - ih) / 2.0; // vertically center icon/text
+
+        if matches!(row.kind, Press::NewTab | Press::NewGroup) {
+            if hovered {
+                round_fill(inset, 7.0, &overlay(ROW_HOVER));
+            }
+            let (symbol, shortcut) = if row.kind == Press::NewTab {
+                ("plus", "⌘T")
+            } else {
+                ("folder.badge.plus", "⇧⌘N")
+            };
+            let fg = if hovered { text_primary() } else { text_secondary() };
+            draw_symbol(symbol, rect(row.indent, vmid(ICON_H), ICON_W, ICON_H), fg);
+            let x = row.indent + ICON_W + 8.0;
+            draw_truncated(&row.label, rect(x, vmid(16.0), (w - x - 56.0).max(0.0), 18.0), &self.ivars().font, fg);
+            self.draw_badge(shortcut, w - HPAD - 8.0, row.top + row.h / 2.0);
+            return;
+        }
 
         // ---- "Sessions" session-list label (mirrors the group labels, no folder icon) ----
         // Sentence case, not uppercase micro-caps: macOS 13+ sidebar sections read "Favorites",
@@ -946,7 +970,12 @@ impl SidebarView {
                 round_fill(inset, 7.0, &overlay(ROW_HOVER));
             }
             let folder = if row.collapsed { "folder.fill" } else { "folder" };
-            draw_symbol(folder, rect(row.indent, vmid(12.0), 14.0, 12.0), text_placeholder());
+            let icon = rect(row.indent, vmid(12.0), 14.0, 12.0);
+            if row.bell {
+                draw_symbol("bell.fill", icon, dot_colors()[3].1);
+            } else {
+                draw_symbol(folder, icon, if row.activity { dot_colors()[5].1 } else { text_placeholder() });
+            }
             let label_x = row.indent + 20.0;
             draw_truncated(&row.label, rect(label_x, vmid(13.0), (w - 34.0 - label_x).max(0.0), 15.0), &self.ivars().font_section, text_placeholder());
             // The "⋯" takes the slot on hover, the same way a session row's lock glyph yields to
@@ -975,10 +1004,6 @@ impl SidebarView {
         }
 
         // ---- Session row (Tab) ----
-        // Selection highlight is a theme-aligned neutral wash (adapts to light/dark), not a fixed accent,
-        // and it is the same chip the action buttons draw. Kept deliberately faint: the row is already
-        // marked by its brighter label, its dot and the "⋯", so the wash only has to place them — a
-        // heavier one reads as a block of color in a sidebar that is otherwise all background.
         if row.selected {
             round_fill(inset, 7.0, &overlay(if hovered { CHIP_HOVER } else { CHIP_BG }));
         } else if hovered {
@@ -1015,25 +1040,6 @@ impl SidebarView {
 
     /// The session icon: one glyph carrying what the session is doing *and* the color the user
     /// picked for the tab.
-    ///
-    /// It replaced a separate status dot that sat to the left of it — two marks in a row, one of
-    /// them a bare disc, saying two halves of the same thing.
-    ///
-    /// **The glyph itself never changes; only its color does.** It used to swap in the filled
-    /// variant while a job ran, so the icon carried the state as *form* and the user's tab color as
-    /// *hue* at once. That is one axis too many for a 14pt glyph: the fill reads as a weight change
-    /// at that size, so a row appeared to bold itself whenever a command ran, competing with
-    /// selection — which is the only thing in this list allowed to change a row's weight.
-    ///
-    /// So hue carries both, with the user's choice on top: an explicit tab color tints the icon in
-    /// the theme's own shade of what was chosen (see [`dot_colors`]) whatever the session is doing,
-    /// faded toward the placeholder tier once that session is dead so the color survives and "dead"
-    /// still reads. Only a tab left on the default color takes its hue from the state — green while
-    /// a job runs, and otherwise the label's own tone, so an ordinary idle row still brightens with
-    /// selection along with its text.
-    ///
-    /// Note what is absent: selection, for the state's part of it. It used to make the dot green,
-    /// which is why green has always meant "the tab you are looking at" rather than "running".
     fn draw_session_icon(row: &Row, fg: theme::Rgb, y: f64) {
         if matches!(row.kind, Press::Tab(id, _) if crate::documents::is_document(id)) {
             draw_symbol("doc.text", rect(row.indent, y, ICON_W, ICON_H), fg);
@@ -1041,109 +1047,30 @@ impl SidebarView {
         }
         // Index defensively: the color index comes from the on-disk layout file and may be anything.
         let explicit = dot_colors().get(row.dot as usize).filter(|_| row.dot != 0).map(|(_, c)| *c);
+        let (symbol, status_color) = match row.state {
+            Status::Waiting => ("pause.circle.fill", Some(dot_colors()[3].1)),
+            Status::Error => ("exclamationmark.triangle.fill", Some(dot_colors()[1].1)),
+            Status::Running => (tab_symbol(), Some(dot_running())),
+            Status::Ended => ("xmark.circle", None),
+            Status::Idle => (tab_symbol(), None),
+        };
         let hue = match (explicit, row.state) {
-            (Some(c), SessionState::Ended) => theme::mix(c, text_placeholder(), 0.45),
-            (Some(c), _) => c,
-            (None, SessionState::Running) => dot_running(),
-            (None, SessionState::Ended) => text_placeholder(),
-            // A tab whose shell has not been started yet is drawn exactly as an idle one, and that
-            // is the point rather than an omission: it is a session the user has simply not opened,
-            // and marking it would advertise an implementation detail as a state worth reading.
-            (None, SessionState::Idle | SessionState::Dormant) => fg,
+            (Some(c), Status::Ended) => theme::mix(c, text_placeholder(), 0.45),
+            (None, Status::Ended) => text_placeholder(),
+            _ => explicit.or(status_color).unwrap_or(fg),
         };
         let icon = rect(row.indent, y, ICON_W, ICON_H);
-        draw_symbol(tab_symbol(), icon, hue);
-        // The running pip: the second channel, and only for the tabs whose first one is spoken for.
-        //
-        // Hue says "working" — but the user's own tab color is drawn on top of it, so the moment a
-        // tab is colored the state has nowhere left to go and a long-running job on it looks exactly
-        // like a prompt. That is the one thing this list is watched for, so a colored session keeps
-        // its color *and* gets a small green disc badged onto the icon's corner.
-        //
-        // A default-colored tab deliberately gets no pip: its glyph is already green, and a badge
-        // beside it re-creates the icon-plus-dot pair that was collapsed into one mark to begin with.
-        // The pip is the fallback for the channel that is taken, not a second mark for everyone.
-        //
-        // Unlike the bell and the activity dot it is drawn on the selected row too: those are unseen
-        // *events*, cleared by looking, while this is a standing fact about the session — and the row
-        // the user is sitting on is the one whose job they are most likely waiting on.
-        if row.state == SessionState::Running && explicit.is_some() {
+        draw_symbol(symbol, icon, hue);
+        // A custom tab color keeps the glyph. Its corner carries the status color.
+        if let (Some(_), Some(color)) = (explicit, status_color) {
             let (bx, by) = (icon.origin.x + ICON_W - PIP + 1.0, y - 1.0);
             // A halo in the card's own surface first: the disc sits on the glyph's top-right
             // stroke (this view is flipped, so `y - 1` is above), and without that gap the two
             // merge into one blob of the tab's color.
             let card = theme::current().card_bg();
             round_fill(rect(bx - 1.0, by - 1.0, PIP + 2.0, PIP + 2.0), (PIP + 2.0) / 2.0, &ns_color(card));
-            round_fill(rect(bx, by, PIP, PIP), PIP / 2.0, &ns_color(dot_running()));
+            round_fill(rect(bx, by, PIP, PIP), PIP / 2.0, &ns_color(color));
         }
-    }
-
-    /// The row of side-by-side "Terminal" and "Group" buttons.
-    ///
-    /// The icon-only New Group button occupies the trailing square.
-    fn draw_actions(&self, row: &Row, w: f64) {
-        let hovering = self.ivars().hovering.get() && !self.ivars().dragging.get();
-        let hx = self.ivars().hover_x.get();
-        let hy = self.ivars().hover_y.get();
-        let in_row = hovering && hy >= row.top && hy < row.top + row.h;
-        let gx = Self::actions_group_x(w);
-        let left = rect(HPAD, row.top, gx - ACTIONS_GAP - HPAD, row.h);
-        let right = rect(gx, row.top, ACTIONS_ICON_W, row.h);
-        let hover_left = in_row && hx < Self::actions_split_x(w);
-        let hover_right = in_row && !hover_left;
-
-        // Both buttons share the same neutral low-opacity wash as a selected session row (no accent
-        // highlight) and carry no outline: the fill alone already lifts them off the card, and a
-        // hairline around them was the only stroke left in the list, so it read as a stray box.
-        let lbg = if hover_left { CHIP_HOVER } else { CHIP_BG };
-        round_fill(left, 7.0, &overlay(lbg));
-        self.draw_btn_content(left, "plus", "Terminal", text_secondary());
-
-        let rbg = if hover_right { CHIP_HOVER } else { CHIP_BG };
-        round_fill(right, 7.0, &overlay(rbg));
-        Self::draw_folder_plus(right, crate::toolbar::icon_tone());
-    }
-
-    /// Button content: icon + text, horizontally centered.
-    fn draw_btn_content(&self, r: NSRect, icon: &str, label: &str, col: (f64, f64, f64)) {
-        let attrs = make_attrs(&self.ivars().font, Some(&ns_color(col)));
-        let ns = NSString::from_str(label);
-        let tw = unsafe { ns.sizeWithAttributes(Some(&attrs)).width };
-        let (icon_w, ig) = (13.0, 6.0);
-        let start = r.origin.x + (r.size.width - (icon_w + ig + tw)) / 2.0;
-        let cy = r.origin.y + r.size.height / 2.0;
-        draw_symbol(icon, rect(start, cy - 6.5, icon_w, 13.0), col);
-        unsafe {
-            ns.drawAtPoint_withAttributes(NSPoint::new(start + icon_w + ig, cy - 8.0), Some(&attrs));
-        }
-    }
-
-    /// Render Lucide’s 24-unit paths at 18 pt with a 1.2 pt stroke.
-    /// Only the theme tint changes. See bundle/Lucide-LICENSE.txt.
-    fn draw_folder_plus(r: NSRect, color: theme::Rgb) {
-        thread_local! {
-            static ICON: RefCell<Option<(theme::Rgb, Retained<NSImage>)>> = const { RefCell::new(None) };
-        }
-        ICON.with(|cache| {
-            let mut cached = cache.borrow_mut();
-            if cached.as_ref().map(|(tone, _)| *tone) != Some(color) {
-                let byte = |v: f64| (v * 255.0).round() as u8;
-                let tint = format!("#{:02x}{:02x}{:02x}", byte(color.0), byte(color.1), byte(color.2));
-                let svg = include_str!("../../bundle/folder-plus.svg").replace("currentColor", &tint);
-                let data = NSData::with_bytes(svg.as_bytes());
-                *cached = NSImage::initWithData(NSImage::alloc(), &data).map(|img| (color, img));
-            }
-            let Some((_, image)) = cached.as_ref() else { return };
-            unsafe {
-                let size = image.size();
-                let x = (r.origin.x + (r.size.width - size.width) / 2.0).round();
-                let y = (r.origin.y + (r.size.height - size.height) / 2.0).round();
-                image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                    NSRect::new(NSPoint::new(x, y), size), NSZeroRect,
-                    NSCompositingOperation::SourceOver, 1.0, true, None,
-                );
-            }
-        });
     }
 
     /// Shortcut hint: small monospace text right-aligned to `right_x`, vertically centered at `cy` (no background).
@@ -1501,10 +1428,6 @@ impl SidebarView {
         // A press elsewhere used to close the search box; it no longer does. The box is dismissed
         // only by Esc, by ⌘F on an empty one, or by the magnifier — clicking a session while a
         // filter is up is *using* the filter, not leaving it.
-        // Dual-button row: by x, land on "Terminal" (left) or "Group" (right).
-        if press == Press::Actions {
-            press = if x < Self::actions_split_x(w) { Press::NewTab } else { Press::NewGroup };
-        }
         // When hitting the "⋯" area at the right of a group/tab row, pop up the corresponding more menu instead.
         if x >= w - 28.0 {
             press = match press {
@@ -1546,7 +1469,7 @@ impl SidebarView {
             _ => return,
         }
         self.ivars().dragging.set(true);
-        self.ivars().hover_key.set(HoverKey { row: Press::None, half: 0 });
+        self.ivars().hover_key.set(Press::None);
         self.ivars().cur_y.set(p.y);
         unsafe { self.setNeedsDisplay(true) };
     }
@@ -1966,7 +1889,7 @@ impl SidebarView {
             53 if editing => self.cancel_rename(),        // Esc
             53 => self.exit_search(),
             36 | 76 if editing => self.commit_rename(),   // Return / Enter
-            36 | 76 => self.select_first_match(),
+            36 | 76 => self.navigate(Navigation::Number(1)),
             _ => self.text_key(buf, event, code),
         }
         unsafe { self.setNeedsDisplay(true) };
@@ -2196,22 +2119,13 @@ impl SidebarView {
         self.ivars().last_edit.set(EditKind::None);
     }
 
-    fn select_first_match(&self) {
-        let ctrl = match self.controller() {
-            Some(c) => c,
-            None => return,
-        };
+    pub fn navigate(&self, action: Navigation) {
+        let Some(ctrl) = self.controller() else { return };
         let snap = ctrl.snapshot();
-        let query = self.ivars().query.borrow().clone();
-        let first = self.build_rows(&snap, &query, self.scroll()).into_iter().find_map(|r| match r.kind {
-            Press::Tab(id, _) => Some(id),
-            _ => None,
-        });
-        if let Some(id) = first {
-            // The box stays: Return picks a session out of the filter, it does not leave it. Focus
-            // follows the selection to the terminal, so the box is left showing its query without
-            // the focus ring — see `has_keyboard`.
+        let query = self.ivars().query.borrow().to_lowercase();
+        if let Some(id) = destination(&snap, &query, action) {
             ctrl.select(id);
+            self.reveal_active_row();
         }
     }
 
@@ -2326,6 +2240,52 @@ extern "C" fn search_anim_tick(ctx: *mut c_void) {
 mod tests {
     use super::*;
 
+    fn navigation_fixture() -> Snapshot {
+        let tab = |id, name: &str| TabSnap {
+            id, title: name.into(), cwd: String::new(), dot: 0, locked: false,
+            state: Status::Idle, bell: false, activity: false,
+        };
+        let mut waiting = tab(2, "Claude");
+        waiting.state = Status::Waiting;
+        let mut unread = tab(1, "Codex");
+        unread.activity = true;
+        Snapshot {
+            active: Some(3),
+            items: vec![
+                ItemSnap::Tab(unread),
+                ItemSnap::Group(crate::app::GroupSnap {
+                    index: 0, name: "Tools".into(), collapsed: true, tabs: vec![waiting],
+                }),
+                ItemSnap::Tab(tab(3, "Notes.md")),
+            ],
+            style: 0,
+        }
+    }
+
+    #[test]
+    fn shortcuts_wrap_in_sidebar_order_and_respect_filters() {
+        use Navigation::*;
+        let mut snap = navigation_fixture();
+        assert_eq!(destination(&snap, "", Next), Some(1));
+        assert_eq!(destination(&snap, "", Previous), Some(2));
+        assert_eq!(destination(&snap, "", Number(2)), Some(2));
+        assert_eq!(destination(&snap, "", Number(9)), None);
+        assert_eq!(destination(&snap, "claude", Number(1)), Some(2));
+        assert_eq!(destination(&snap, "absent", Next), None);
+        snap.active = None;
+        assert_eq!(destination(&snap, "", Previous), Some(3));
+        assert_eq!(destination(&snap, "", Next), Some(1));
+    }
+
+    #[test]
+    fn alerts_precede_unread_tabs_and_skip_the_active_tab() {
+        let mut snap = navigation_fixture();
+        assert_eq!(destination(&snap, "", Navigation::Attention), Some(2));
+        snap.active = Some(2);
+        assert_eq!(destination(&snap, "", Navigation::Attention), Some(1));
+        assert_eq!(destination(&snap, "claude", Navigation::Attention), None);
+    }
+
     fn row(kind: Press, top: f64) -> Row {
         Row {
             top,
@@ -2336,7 +2296,7 @@ mod tests {
             selected: false,
             collapsed: false,
             dot: 0,
-            state: SessionState::Idle,
+            state: Status::Idle,
             activity: false,
             bell: false,
             count: 0,

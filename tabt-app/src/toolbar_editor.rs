@@ -1,59 +1,25 @@
-//! Settings → Toolbar: the customizer, a picture of the toolbar you can rearrange by hand.
-//!
-//! It replaces a column of checkboxes, which named the buttons and showed none of them — the same
-//! trade the theme grid (`theme_grid.rs`) replaced the theme pop-up over, and the same answer: draw
-//! the thing being chosen. Each button is drawn exactly as the window draws it — the theme's
-//! background behind it, the icon at [`toolbar::ICON_PT`] in the tone [`toolbar::icon_tone`] gives
-//! it, the 44pt item box and the capsule measured off a live window's own item views — so the pane
-//! and the title bar show the same row of buttons rather than an illustration of one.
-//!
-//! **One editable row per group** ([`toolbar::Group`]): AI, then Common, drawn as the toolbar draws
-//! them — one capsule each with a space between. That is why there is no "Space" tile: the break
-//! between the capsules is the break between the rows, and a button that could be dragged either
-//! side of it would be saying the same thing twice.
-//!
-//! **A button's group is the button's, not the row's.** The AI row is the launchers and nothing
-//! else, so a drag cannot carry one across the gap — the other row simply is not a drop target, and
-//! releasing over it removes the button rather than moving it. What the user arranges is the order
-//! within a row. The palette below is split the same way for the same reason: one undivided pile of
-//! removed buttons would offer a Claude tile to the Common row and then refuse the drop, so each
-//! half is labeled and holds only what its row can take.
-//!
-//! It is deliberately **not** a picture of the whole title bar. The traffic lights and the session
-//! title used to be drawn here for realism, and they cost the row most of its width for nothing an
-//! editor needs; the strip is the part being edited, at full size, and nothing else.
-//!
-//! Below the rows are the buttons currently *out* of the toolbar. Dragging moves one either way:
-//! into a row to add it, out of both to remove it. Two things about that drag are deliberate:
-//!
-//! - **A press that never moves does nothing.** The easy bug here is a mouse-up landing outside a
-//!   row reading as "remove", so a stray click on a button would delete it.
-//! - **The arrangement is committed once, on release.** `Toolbar::rebuild` removes and re-inserts
-//!   every item; doing that per frame of a drag is the same mistake as applying a font size per
-//!   pixel of the slider's travel.
-//!
-//! The item metrics are measured, not documented — AppKit answers none of them, and an item's frame
-//! is only readable once it has been inserted into a laid-out toolbar. That is the same footing
-//! `TOGGLE_RIGHT_X` and the card's `WINDOW_RADIUS` stand on.
+//! Settings → Toolbar. The preview follows the terminal theme, while the fixed
+//! catalog follows the settings window's appearance. Each edit commits once on
+//! release. Preview drags never change the live toolbar until then.
 
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
+use objc2::runtime::AnyObject;
+use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSEvent, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSGraphicsContext,
-    NSStringDrawing, NSView,
+    NSBezierPath, NSButton, NSColor, NSColorSpace, NSEvent, NSFont, NSFontWeightMedium, NSFontWeightRegular,
+    NSGraphicsContext, NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSString};
 
 use crate::app::AppController;
 use crate::header::HEADER_H;
 use crate::theme;
-use crate::toolbar;
+use crate::toolbar::{self, ITEM_W};
 use crate::view::{make_attrs, ns_color, rect, round_fill, round_stroke};
 
-/// Margin between the pane's edge and everything in it. Also where the dialog puts the pane's one
-/// standard control, the Restore Defaults button.
+/// Shared horizontal inset for the editor and its footer controls.
 pub const PAD_X: f64 = 14.0;
 /// Top of the first group's heading, under the caption line.
 const ROWS_Y: f64 = 30.0;
@@ -64,12 +30,8 @@ const ROW_RADIUS: f64 = 8.0;
 /// and a run that grows leftwards off a fixed right edge moves every button whenever one is added.
 const ROW_PAD: f64 = 6.0;
 /// Gap between one group's row and the next group's heading.
-const ROW_GAP: f64 = 16.0;
+const ROW_GAP: f64 = 12.0;
 
-/// One bordered toolbar item's footprint. Measured off a live window's own item views — AppKit
-/// exposes no metric for it, and an item's frame is only readable once it has been inserted into a
-/// toolbar that has been laid out. Items abut: the run's rhythm is the item width alone.
-const ITEM_W: f64 = 44.0;
 /// The capsule recent macOS draws behind a run of adjacent items: how far it is inset into the band,
 /// and so how tall it is. Measured off the same window.
 const PLATTER_INSET: f64 = 8.0;
@@ -82,19 +44,13 @@ const ICON_BOX: f64 = 17.0;
 /// A palette tile: the icon over its name.
 const TILE_W: f64 = 76.0;
 const TILE_H: f64 = 52.0;
-const TILE_GAP: f64 = 10.0;
+const TILE_GAP: f64 = 8.0;
 /// Gap between the last row and the palette's heading, and the height a heading occupies.
-const PALETTE_TOP: f64 = 20.0;
+const PALETTE_TOP: f64 = 16.0;
 const HEADING_H: f64 = 20.0;
-/// The palette is split per group, so each half needs naming under the one "Not in the toolbar"
-/// heading. Deliberately smaller than [`HEADING_H`] and separated by less than [`PALETTE_TOP`]: the
-/// pane is a fixed height and clips rather than scrolls, so a second full-weight heading and a
-/// second full gap is height the last tile row cannot spare.
 const SUBHEAD_H: f64 = 17.0;
 const SECTION_GAP: f64 = 8.0;
 
-/// How far the pointer must travel before a press becomes a drag. Below this the gesture is a
-/// click, and a click here does nothing at all (see the module docs).
 const DRAG_SLOP: f64 = 3.0;
 
 /// Where a press landed. `Copy`, so the whole thing stays in a `Cell`.
@@ -107,9 +63,77 @@ enum Press {
     Palette(usize, usize),
 }
 
-/// No drop target — the pointer is over neither row, which for a button already in one means
-/// "remove".
-const NO_DROP: (usize, usize) = (usize::MAX, 0);
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DropAt {
+    Insert(usize, usize),
+    Remove,
+    Cancel,
+}
+
+#[derive(Clone, PartialEq)]
+struct Layout {
+    order: Vec<String>,
+    hidden: Vec<String>,
+}
+
+impl Layout {
+    fn current() -> Self {
+        Self {
+            order: crate::settings::toolbar_order(),
+            hidden: crate::settings::toolbar_hidden(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct History {
+    undo: Vec<Layout>,
+    redo: Vec<Layout>,
+}
+
+impl History {
+    fn record(&mut self, current: Layout) {
+        if self.undo.len() == 50 {
+            self.undo.remove(0);
+        }
+        self.undo.push(current);
+        self.redo.clear();
+    }
+
+    fn step(&mut self, current: Layout, redo: bool) -> Option<Layout> {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        let next = from.pop()?;
+        to.push(current);
+        Some(next)
+    }
+}
+
+/// Insertion indices already exclude the dragged tool.
+fn edit_row(row: &mut Vec<&'static str>, group: usize, key: &'static str, target: DropAt) -> bool {
+    let old = row.iter().position(|k| *k == key);
+    match target {
+        DropAt::Insert(g, at) if g == group => {
+            let at = at.min(row.len() - usize::from(old.is_some()));
+            if old == Some(at) {
+                return false;
+            }
+            if let Some(i) = old {
+                row.remove(i);
+            }
+            row.insert(at, key);
+        }
+        DropAt::Remove => {
+            let Some(i) = old else { return false };
+            row.remove(i);
+        }
+        _ => return false,
+    }
+    true
+}
 
 pub struct EditorIvars {
     controller: Cell<*const AppController>,
@@ -117,15 +141,16 @@ pub struct EditorIvars {
     /// from [`toolbar::rows`] and pushed back to the controller on mouse-up, so a drag in flight
     /// never touches the real toolbar.
     rows: RefCell<Vec<Vec<&'static str>>>,
-    /// The buttons currently in neither row, one list per group like `rows` and in the same order,
-    /// because a tile can only be dropped into its own group's row.
-    palette: RefCell<Vec<Vec<&'static str>>>,
+    palette: Vec<Vec<&'static str>>,
+    history: RefCell<History>,
+    buttons: RefCell<Option<[Retained<NSButton>; 2]>>,
+    hover: Cell<Press>,
+    tracking_added: Cell<bool>,
     press: Cell<Press>,
     start: Cell<NSPoint>,
     cur: Cell<NSPoint>,
     dragging: Cell<bool>,
-    /// Where the dragged button would land: `(row, index)`, or [`NO_DROP`].
-    drop_at: Cell<(usize, usize)>,
+    drop_at: Cell<DropAt>,
 }
 
 declare_class!(
@@ -157,13 +182,48 @@ declare_class!(
             self.render();
         }
 
+        #[method(updateTrackingAreas)]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            if self.ivars().tracking_added.get() {
+                return;
+            }
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let opts = NSTrackingAreaOptions::NSTrackingMouseMoved
+                | NSTrackingAreaOptions::NSTrackingMouseEnteredAndExited
+                | NSTrackingAreaOptions::NSTrackingActiveInKeyWindow
+                | NSTrackingAreaOptions::NSTrackingInVisibleRect;
+            let owner: &AnyObject = unsafe { &*(self as *const Self as *const AnyObject) };
+            let zero = rect(0.0, 0.0, 0.0, 0.0);
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(mtm.alloc(), zero, opts, Some(owner), None)
+            };
+            unsafe { self.addTrackingArea(&area) };
+            self.ivars().tracking_added.set(true);
+        }
+
+        #[method(mouseMoved:)]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.set_hover(self.hit(self.local_point(event)));
+        }
+
+        #[method(mouseEntered:)]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.set_hover(self.hit(self.local_point(event)));
+        }
+
+        #[method(mouseExited:)]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.set_hover(Press::None);
+        }
+
         #[method(mouseDown:)]
         fn mouse_down(&self, event: &NSEvent) {
             let p = self.local_point(event);
             self.ivars().start.set(p);
             self.ivars().cur.set(p);
             self.ivars().dragging.set(false);
-            self.ivars().drop_at.set(NO_DROP);
+            self.ivars().drop_at.set(DropAt::Cancel);
             self.ivars().press.set(self.hit(p));
         }
 
@@ -186,8 +246,8 @@ declare_class!(
         }
 
         #[method(mouseUp:)]
-        fn mouse_up(&self, _event: &NSEvent) {
-            self.finish_drag();
+        fn mouse_up(&self, event: &NSEvent) {
+            self.finish_drag(self.local_point(event));
         }
     }
 );
@@ -198,12 +258,25 @@ impl ToolbarEditor {
         let this = this.set_ivars(EditorIvars {
             controller: Cell::new(std::ptr::null()),
             rows: RefCell::new(vec![Vec::new(); toolbar::Group::ALL.len()]),
-            palette: RefCell::new(vec![Vec::new(); toolbar::Group::ALL.len()]),
+            palette: toolbar::Group::ALL
+                .iter()
+                .map(|group| {
+                    toolbar::CUSTOMIZABLE
+                        .iter()
+                        .filter(|e| e.group == *group)
+                        .map(|e| e.key)
+                        .collect()
+                })
+                .collect(),
+            history: RefCell::new(History::default()),
+            buttons: RefCell::new(None),
+            hover: Cell::new(Press::None),
+            tracking_added: Cell::new(false),
             press: Cell::new(Press::None),
             start: Cell::new(NSPoint::new(0.0, 0.0)),
             cur: Cell::new(NSPoint::new(0.0, 0.0)),
             dragging: Cell::new(false),
-            drop_at: Cell::new(NO_DROP),
+            drop_at: Cell::new(DropAt::Cancel),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
         this.reload();
@@ -228,36 +301,57 @@ impl ToolbarEditor {
     pub fn reload(&self) {
         let (ai, common) = toolbar::rows();
         *self.ivars().rows.borrow_mut() = vec![ai, common];
-        let (ai_out, common_out) = toolbar::removed();
-        *self.ivars().palette.borrow_mut() = vec![ai_out, common_out];
+        self.cancel_drag();
+        self.set_hover(Press::None);
+        self.update_buttons();
         unsafe { self.setNeedsDisplay(true) };
     }
 
-    /// Back to the bar a fresh config produces — [`toolbar::defaults`], not every entry: the table
-    /// deliberately keeps the newer buttons in the palette, and "restore" must not drag them in.
-    ///
-    /// The hidden set goes back to **empty**, and it has to: keeping the palette's buttons out of
-    /// the restored bar is `default_on`'s job, not the hidden set's. `toolbar::rows()` appends an
-    /// unmentioned button only when its table entry says `default_on`, so the order alone already
-    /// produces exactly the default bar. Writing the palette's keys into `toolbar_hidden` — which
-    /// is what this used to do — records "the user hid these" about buttons the user never saw, and
-    /// that is the one state the hidden set is stored *as* the hidden set to avoid: a later version
-    /// that turns one of them on by default, or that reuses one of those keys, is filtered out for
-    /// this config forever, with the release notes saying the button is there and no way to tell why.
-    pub fn restore_defaults(&self) {
-        if let Some(c) = self.controller() {
-            let order = toolbar::defaults();
-            c.set_toolbar_layout(order.iter().map(|k| k.to_string()).collect(), Vec::new());
+    pub fn bind_buttons(&self, buttons: [Retained<NSButton>; 2]) {
+        *self.ivars().buttons.borrow_mut() = Some(buttons);
+        self.update_buttons();
+    }
+
+    fn update_buttons(&self) {
+        if let Some([undo, redo]) = self.ivars().buttons.borrow().as_ref() {
+            let h = self.ivars().history.borrow();
+            undo.setEnabled(!h.undo.is_empty());
+            redo.setEnabled(!h.redo.is_empty());
         }
+    }
+
+    fn apply(&self, layout: Layout, record: bool) {
+        let Some(c) = self.controller() else { return };
+        let current = Layout::current();
+        if current == layout {
+            return;
+        }
+        if record {
+            self.ivars().history.borrow_mut().record(current);
+        }
+        c.set_toolbar_layout(layout.order, layout.hidden);
         self.reload();
     }
 
-    /// How tall the pane's content is, so the dialog can place what goes under it. Measured against
-    /// the *worst* case — every button in the palette — because the pane is a fixed size and a
-    /// palette taller than its frame is clipped, not scrolled.
-    /// Per *section*, not over the whole table: the halves wrap independently, so five AI buttons and
-    /// twelve common ones are two rows plus one, which `ceil(17 / cols)` would under-count by a whole
-    /// row — and the shortfall is invisible until the bottom tiles are already cut off.
+    pub fn step_history(&self, redo: bool) {
+        let next = self.ivars().history.borrow_mut().step(Layout::current(), redo);
+        if let Some(layout) = next {
+            self.apply(layout, false);
+        }
+    }
+
+    pub fn restore_defaults(&self) {
+        let order = toolbar::defaults().into_iter().map(String::from).collect();
+        self.apply(
+            Layout {
+                order,
+                hidden: Vec::new(),
+            },
+            true,
+        );
+    }
+
+    /// The two groups wrap independently, so measure each section separately.
     pub fn height(&self, width: f64) -> f64 {
         let cols = self.cols(width);
         let mut h = self.palette_top() + HEADING_H;
@@ -276,7 +370,10 @@ impl ToolbarEditor {
     /// A row's height: the window's own title-bar band, read back off it, so an item in the pane is
     /// the size it will be in the window.
     fn row_h(&self) -> f64 {
-        self.controller().map(|c| c.band_h()).unwrap_or(HEADER_H)
+        self.controller()
+            .map(|c| c.band_h())
+            .unwrap_or(HEADER_H)
+            .clamp(44.0, 56.0)
     }
 
     /// Heading and strip for group `g`, by index into [`toolbar::Group::ALL`].
@@ -305,9 +402,6 @@ impl ToolbarEditor {
         (((width - 2.0 * PAD_X + TILE_GAP) / (TILE_W + TILE_GAP)).floor() as usize).max(1)
     }
 
-    /// How many tile rows group `g`'s palette occupies. Never zero: an empty half still has to hold
-    /// the line its "nothing here" note is drawn on, and reserving it keeps the half below from
-    /// sliding up and down as the last tile leaves.
     fn palette_rows(&self, count: usize) -> usize {
         count.div_ceil(self.cols(self.frame().size.width)).max(1)
     }
@@ -316,7 +410,7 @@ impl ToolbarEditor {
     fn section_top(&self, g: usize) -> f64 {
         let mut y = self.palette_top() + HEADING_H;
         for prev in 0..g {
-            let n = self.ivars().palette.borrow()[prev].len();
+            let n = self.ivars().palette[prev].len();
             y += SUBHEAD_H + self.palette_rows(n) as f64 * (TILE_H + TILE_GAP) + SECTION_GAP;
         }
         y
@@ -347,13 +441,25 @@ impl ToolbarEditor {
             .collect()
     }
 
-    /// Row `g`'s list without the button being dragged out of it — what the run will look like once
-    /// the drop lands, and therefore what the insertion point has to be measured against.
+    fn set_hover(&self, target: Press) {
+        if self.ivars().hover.replace(target) != target {
+            unsafe { self.setNeedsDisplay(true) };
+        }
+    }
+
+    fn tool(&self, press: Press) -> Option<(usize, &'static str)> {
+        match press {
+            Press::Row(g, i) => Some((g, *self.ivars().rows.borrow()[g].get(i)?)),
+            Press::Palette(g, i) => Some((g, *self.ivars().palette[g].get(i)?)),
+            Press::None => None,
+        }
+    }
+
     fn preview_keys(&self, g: usize) -> Vec<&'static str> {
         let mut keys = self.ivars().rows.borrow()[g].clone();
-        if let Press::Row(from, i) = self.ivars().press.get() {
-            if self.ivars().dragging.get() && from == g && i < keys.len() {
-                keys.remove(i);
+        if self.ivars().dragging.get() {
+            if let Some((_, key)) = self.tool(self.ivars().press.get()) {
+                keys.retain(|k| *k != key);
             }
         }
         keys
@@ -374,7 +480,7 @@ impl ToolbarEditor {
             return Press::None;
         }
         for g in 0..toolbar::Group::ALL.len() {
-            for i in 0..self.ivars().palette.borrow()[g].len() {
+            for i in 0..self.ivars().palette[g].len() {
                 if contains(self.tile_rect(g, i), p) {
                     return Press::Palette(g, i);
                 }
@@ -383,104 +489,71 @@ impl ToolbarEditor {
         Press::None
     }
 
-    /// The group the button being dragged belongs to, which is the only row that will take it. Read
-    /// from the press rather than the drop, because [`Self::drop_target`] runs on every motion event
-    /// and the press is the only end of the gesture that names a button.
-    fn dragged_group(&self) -> Option<usize> {
-        let key = match self.ivars().press.get() {
-            Press::Row(g, i) => self.ivars().rows.borrow()[g].get(i).copied(),
-            Press::Palette(g, i) => self.ivars().palette.borrow()[g].get(i).copied(),
-            Press::None => None,
-        }?;
-        let group = toolbar::entry(key)?.group;
-        toolbar::Group::ALL.iter().position(|g| *g == group)
-    }
-
-    /// Where the dragged button would land: `(row, index)`, or [`NO_DROP`] when the pointer is over
-    /// neither row.
-    ///
-    /// A row only takes its **own** group's buttons, so the pointer being over the other one is not a
-    /// drop target at all — for a tile it means nothing happens, and for a button already placed it
-    /// reads as "remove", the same as the pointer being outside both. Refusing here rather than at
-    /// mouse-up is what keeps the insertion line from promising a drop that will not happen.
-    fn drop_target(&self, p: NSPoint) -> (usize, usize) {
-        let mine = self.dragged_group();
+    fn drop_target(&self, p: NSPoint) -> DropAt {
+        let press = self.ivars().press.get();
+        let Some((mine, _)) = self.tool(press) else {
+            return DropAt::Cancel;
+        };
         for g in 0..toolbar::Group::ALL.len() {
             let row = self.row_rect(g);
             if !contains(row, p) {
                 continue;
             }
-            if mine != Some(g) {
-                return NO_DROP;
+            if mine != g {
+                return DropAt::Cancel;
             }
-            let keys = self.preview_keys(g);
-            let rects = self.item_rects(&keys, row);
+            let rects = self.item_rects(&self.preview_keys(g), row);
             let at = rects.iter().filter(|r| p.x > r.origin.x + r.size.width / 2.0).count();
-            return (g, at);
+            return DropAt::Insert(g, at);
         }
-        NO_DROP
+        if matches!(press, Press::Row(..)) {
+            DropAt::Remove
+        } else {
+            DropAt::Cancel
+        }
     }
 
-    /// Apply the drag and push the result through to the toolbar. The one place the arrangement is
-    /// committed, and only ever from a mouse-up.
-    fn finish_drag(&self) {
-        let press = self.ivars().press.get();
-        let dragging = self.ivars().dragging.get();
-        let (drop_row, drop_at) = self.ivars().drop_at.get();
+    pub fn cancel_drag(&self) -> bool {
+        let dragging = self.ivars().dragging.replace(false);
         self.ivars().press.set(Press::None);
-        self.ivars().dragging.set(false);
-        self.ivars().drop_at.set(NO_DROP);
-        if !dragging {
-            // A press that never moved. Deliberately nothing: a stray click must not delete a
-            // button, and there is no second meaning for it here.
+        self.ivars().drop_at.set(DropAt::Cancel);
+        if dragging {
             unsafe { self.setNeedsDisplay(true) };
-            return;
         }
-        {
-            let mut rows = self.ivars().rows.borrow_mut();
-            let mut palette = self.ivars().palette.borrow_mut();
-            let landed = drop_row != NO_DROP.0;
-            match press {
-                Press::Row(g, i) if i < rows[g].len() => {
-                    let key = rows[g].remove(i);
-                    if landed {
-                        let at = drop_at.min(rows[drop_row].len());
-                        rows[drop_row].insert(at, key);
-                    } else {
-                        // Dragged out of its row: removed, and offered back in its own half of the
-                        // palette at the place the table would put it, not at the end of a growing
-                        // pile. `g` is that half — a row only ever held its own group's buttons.
-                        insert_by_table(&mut palette[g], key);
-                    }
-                }
-                Press::Palette(g, i) if i < palette[g].len() && landed => {
-                    let key = palette[g].remove(i);
-                    let at = drop_at.min(rows[drop_row].len());
-                    rows[drop_row].insert(at, key);
-                }
-                // Dropped a palette tile outside the rows, or a press on nothing: no change.
-                _ => {}
+        dragging
+    }
+
+    fn finish_drag(&self, p: NSPoint) {
+        let press = self.ivars().press.get();
+        let Some((g, key)) = self.tool(press) else { return };
+        let target = if self.ivars().dragging.get() {
+            self.drop_target(p)
+        } else if matches!(press, Press::Palette(..)) && self.hit(p) == press {
+            if self.ivars().rows.borrow()[g].contains(&key) {
+                DropAt::Remove
+            } else {
+                DropAt::Insert(g, usize::MAX)
             }
-        }
-        let rows = self.ivars().rows.borrow();
-        let order: Vec<String> =
-            toolbar::flatten(&rows[0], &rows[1]).iter().map(|k| k.to_string()).collect();
-        let mut hidden: Vec<String> =
-            self.ivars().palette.borrow().iter().flatten().map(|k| k.to_string()).collect();
-        // A key this build does not know is one a *newer* version hid, and it is not the
-        // customizer's to drop: the editor only ever saw the buttons in this table, so anything
-        // else is carried through untouched rather than rewritten out by the first drag. The
-        // divider is not a button and never belongs in this set, whatever an older config says.
-        hidden.extend(
-            crate::settings::toolbar_hidden()
+        } else {
+            DropAt::Cancel
+        };
+        self.cancel_drag();
+        let mut rows = self.ivars().rows.borrow().clone();
+        if edit_row(&mut rows[g], g, key, target) {
+            let order = toolbar::flatten(&rows[0], &rows[1])
                 .into_iter()
-                .filter(|k| toolbar::entry(k).is_none() && k != toolbar::SPACE_KEY),
-        );
-        drop(rows);
-        if let Some(c) = self.controller() {
-            c.set_toolbar_layout(order, hidden);
+                .map(String::from)
+                .collect();
+            // Preserve hidden keys this build doesn't know and leave untouched
+            // optional tools eligible for future changes to their defaults.
+            let mut hidden = crate::settings::toolbar_hidden();
+            hidden.retain(|k| k != key && k != toolbar::SPACE_KEY);
+            if target == DropAt::Remove {
+                hidden.push(key.into());
+            }
+            self.apply(Layout { order, hidden }, true);
         }
-        unsafe { self.setNeedsDisplay(true) };
+        self.set_hover(self.hit(p));
     }
 
     fn local_point(&self, event: &NSEvent) -> NSPoint {
@@ -495,27 +568,56 @@ impl ToolbarEditor {
         let tone = toolbar::icon_tone();
         let dragging = self.ivars().dragging.get();
 
-        let caption = unsafe { NSFont::systemFontOfSize_weight(11.0, NSFontWeightRegular) };
-        let heading = unsafe { NSFont::systemFontOfSize_weight(11.0, NSFontWeightMedium) };
-        let tile_font = unsafe { NSFont::systemFontOfSize_weight(10.0, NSFontWeightRegular) };
+        let caption = unsafe { NSFont::systemFontOfSize_weight(12.0, NSFontWeightRegular) };
+        let heading = unsafe { NSFont::systemFontOfSize_weight(12.0, NSFontWeightMedium) };
+        let tile_font = unsafe { NSFont::systemFontOfSize_weight(11.0, NSFontWeightRegular) };
         let secondary = unsafe { NSColor::secondaryLabelColor() };
-
+        let primary = unsafe { NSColor::labelColor() };
+        let accent = unsafe { NSColor::controlAccentColor() };
+        let hover = self.ivars().hover.get();
+        let palette = &self.ivars().palette;
+        let rows = self.ivars().rows.borrow();
+        let target = self.ivars().drop_at.get();
+        let tool = self.tool(if dragging { self.ivars().press.get() } else { hover });
+        let hint = tool.and_then(|(g, key)| {
+            let entry = toolbar::entry(key)?;
+            let action = if dragging {
+                match target {
+                    DropAt::Insert(..) => "Release to place",
+                    DropAt::Remove => "Release to remove",
+                    DropAt::Cancel => "Release to cancel",
+                }
+            } else if matches!(hover, Press::Row(..)) {
+                "Drag to reorder or drag out to remove"
+            } else if rows[g].contains(&key) {
+                "Click to remove"
+            } else {
+                "Click to add"
+            };
+            Some(format!("{}   ·   {action}", entry.tip))
+        });
         draw_text(
-            "Drag a button to arrange its row, or out of it to remove. Each row takes its own buttons.",
-            NSPoint::new(PAD_X, 8.0),
+            hint.as_deref()
+                .unwrap_or("Click a tool to add or remove it. Drag icons to reorder within a group."),
+            NSPoint::new(PAD_X, 6.0),
             &caption,
             &secondary,
         );
 
         // ---- One row per group, each drawn as the window would draw it ----
         for (g, group) in toolbar::Group::ALL.iter().enumerate() {
-            draw_text(group.label(), NSPoint::new(PAD_X, self.heading_y(g)), &heading, &secondary);
+            let title = format!("{}   ·   {} of {}", group.label(), rows[g].len(), palette[g].len());
+            draw_text(&title, NSPoint::new(PAD_X, self.heading_y(g)), &heading, &primary);
 
             let row = self.row_rect(g);
             // `ns_color`, not `ns_color_bg`: the opacity setting belongs to a window over a desktop,
             // and inside this panel it would show the panel's own background through the preview.
             round_fill(row, ROW_RADIUS, &ns_color(t.bg));
-            round_stroke(inset(row, 0.5), ROW_RADIUS, 1.0, &ns_color(t.card_border()));
+            if dragging && tool.is_some_and(|(mine, _)| mine == g) {
+                round_stroke(inset(row, 1.0), ROW_RADIUS, 2.0, &accent);
+            } else {
+                round_stroke(inset(row, 0.5), ROW_RADIUS, 1.0, &ns_color(t.card_border()));
+            }
 
             let keys = self.preview_keys(g);
             let rects = self.item_rects(&keys, row);
@@ -537,14 +639,26 @@ impl ToolbarEditor {
                 let h = plate.size.height;
                 round_fill(plate, h / 2.0, &ns_color(theme::mix(t.fg, t.bg, 0.88)));
             }
-            for (k, r) in keys.iter().zip(rects.iter()) {
+            for (i, (k, r)) in keys.iter().zip(rects.iter()).enumerate() {
+                if !dragging && hover == Press::Row(g, i) {
+                    let bg = rect(
+                        r.origin.x + 3.0,
+                        r.origin.y + PLATTER_INSET,
+                        ITEM_W - 6.0,
+                        r.size.height - 2.0 * PLATTER_INSET,
+                    );
+                    round_fill(bg, bg.size.height / 2.0, &ns_color(theme::mix(t.fg, t.bg, 0.74)));
+                }
                 self.draw_entry(k, *r, tone);
             }
 
             // The insertion caret, in the system accent color — the one mark here that must read the
             // same on every theme, so it is deliberately not theme-derived.
-            let (drop_row, drop_at) = self.ivars().drop_at.get();
-            if dragging && drop_row == g {
+            let insertion = match target {
+                DropAt::Insert(group, at) if group == g => Some(at),
+                _ => None,
+            };
+            if let Some(drop_at) = insertion {
                 let i = drop_at.min(rects.len());
                 let x = match (i, rects.get(i.wrapping_sub(1))) {
                     (0, _) => row.origin.x + ROW_PAD,
@@ -562,7 +676,7 @@ impl ToolbarEditor {
             restore_state();
 
             // An empty row is a drop target with nothing in it to say so.
-            if keys.is_empty() && !(dragging && drop_row == g) {
+            if keys.is_empty() && insertion.is_none() {
                 let attrs = make_attrs(&caption, Some(&ns_color(theme::mix(t.fg, t.bg, 0.6))));
                 let s = NSString::from_str("Drag a button here");
                 let sz = unsafe { s.sizeWithAttributes(Some(&attrs)) };
@@ -577,7 +691,11 @@ impl ToolbarEditor {
                 };
             }
             // …and a run wider than the pane says so at the cut, rather than looking sliced.
-            if rects.last().map(|r| r.origin.x + r.size.width > row.origin.x + row.size.width).unwrap_or(false) {
+            if rects
+                .last()
+                .map(|r| r.origin.x + r.size.width > row.origin.x + row.size.width)
+                .unwrap_or(false)
+            {
                 let attrs = make_attrs(&caption, Some(&ns_color(theme::mix(t.fg, t.bg, 0.55))));
                 let s = NSString::from_str("…");
                 let sz = unsafe { s.sizeWithAttributes(Some(&attrs)) };
@@ -593,57 +711,75 @@ impl ToolbarEditor {
             }
         }
 
-        // ---- The palette: what is in neither row, split the same way the rows are ----
-        // A tile can only be dropped into its own group's row, so the halves are labeled: one
-        // undivided pile would be inviting a Claude tile into the Common row and then refusing it.
-        let palette = self.ivars().palette.borrow().clone();
-        draw_text("Not in the toolbar", NSPoint::new(PAD_X, self.palette_top()), &heading, &secondary);
-        let skip = match (dragging, self.ivars().press.get()) {
-            // The tile being dragged is under the pointer instead of in its slot.
-            (true, Press::Palette(g, i)) => Some((g, i)),
-            _ => None,
+        // The catalog follows the system panel, even with a dark terminal and light macOS.
+        let panel_tone = unsafe {
+            primary
+                .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                .map(|c| (c.redComponent(), c.greenComponent(), c.blueComponent()))
+                .unwrap_or(tone)
         };
-        let faint = unsafe { NSColor::tertiaryLabelColor() };
+        draw_text("All tools", NSPoint::new(PAD_X, self.palette_top()), &heading, &primary);
         for (g, group) in toolbar::Group::ALL.iter().enumerate() {
-            let top = self.section_top(g);
-            draw_text(group.label(), NSPoint::new(PAD_X, top), &tile_font, &faint);
+            draw_text(
+                group.label(),
+                NSPoint::new(PAD_X, self.section_top(g)),
+                &tile_font,
+                &secondary,
+            );
             for (i, k) in palette[g].iter().enumerate() {
-                if skip == Some((g, i)) {
-                    continue;
-                }
                 let r = self.tile_rect(g, i);
-                let icon = rect(r.origin.x + (TILE_W - ICON_BOX) / 2.0, r.origin.y + 8.0, ICON_BOX, ICON_BOX);
-                self.draw_entry(k, icon, tone);
-                if let Some(e) = toolbar::entry(k) {
-                    draw_centered(e.label, rect(r.origin.x, r.origin.y + 30.0, TILE_W, 14.0), &tile_font, &secondary);
+                let on = rows[g].contains(k);
+                let hot = !dragging && hover == Press::Palette(g, i);
+                let tint = if on { &accent } else { &primary };
+                let alpha = match (on, hot) {
+                    (true, true) => 0.21,
+                    (true, false) => 0.12,
+                    (false, true) => 0.09,
+                    (false, false) => 0.035,
+                };
+                round_fill(r, 8.0, unsafe { &tint.colorWithAlphaComponent(alpha) });
+                let edge = unsafe {
+                    tint.colorWithAlphaComponent(if hot {
+                        0.70
+                    } else if on {
+                        0.42
+                    } else {
+                        0.10
+                    })
+                };
+                round_stroke(inset(r, 0.5), 8.0, 1.0, &edge);
+                if on {
+                    draw_text(
+                        "✓",
+                        NSPoint::new(r.origin.x + TILE_W - 15.0, r.origin.y + 2.0),
+                        &heading,
+                        &accent,
+                    );
                 }
-            }
-            if palette[g].is_empty() {
-                draw_text(
-                    "All in the toolbar.",
-                    NSPoint::new(PAD_X, top + SUBHEAD_H + 2.0),
-                    &tile_font,
-                    &faint,
+                let icon = rect(
+                    r.origin.x + (TILE_W - ICON_BOX) / 2.0,
+                    r.origin.y + 8.0,
+                    ICON_BOX,
+                    ICON_BOX,
                 );
+                self.draw_entry(k, icon, panel_tone);
+                if let Some(e) = toolbar::entry(k) {
+                    draw_centered(
+                        e.label,
+                        rect(r.origin.x, r.origin.y + 30.0, TILE_W, 14.0),
+                        &tile_font,
+                        &primary,
+                    );
+                }
             }
         }
 
-        // ---- The button under the pointer, drawn last so it rides over everything ----
-        if dragging {
-            let key = match self.ivars().press.get() {
-                Press::Row(g, i) => self.ivars().rows.borrow()[g].get(i).copied(),
-                Press::Palette(g, i) => palette[g].get(i).copied(),
-                Press::None => None,
-            };
-            if let Some(k) = key {
-                let p = self.ivars().cur.get();
-                let r = rect(p.x - ITEM_W / 2.0, p.y - PLATE_H / 2.0, ITEM_W, PLATE_H);
-                // A faint plate under it, so the icon stays legible over the panel's own background
-                // as well as over a themed row.
-                let plate = unsafe { NSColor::controlAccentColor().colorWithAlphaComponent(0.16) };
-                round_fill(r, PLATE_H / 2.0, &plate);
-                self.draw_entry(k, r, tone);
-            }
+        if let (true, Some((_, key))) = (dragging, tool) {
+            let p = self.ivars().cur.get();
+            let r = rect(p.x - ITEM_W / 2.0, p.y - PLATE_H / 2.0, ITEM_W, PLATE_H);
+            round_fill(r, PLATE_H / 2.0, &ns_color(t.bg));
+            round_stroke(inset(r, 0.5), PLATE_H / 2.0, 1.0, &accent);
+            self.draw_entry(key, r, tone);
         }
     }
 
@@ -658,14 +794,6 @@ impl ToolbarEditor {
         );
         toolbar::draw_icon(e.symbol, box_r, tone);
     }
-}
-
-/// Put `key` back into the palette where [`toolbar::CUSTOMIZABLE`] would have it, so removing three
-/// buttons leaves them in the table's order rather than in the order they were dragged out.
-fn insert_by_table(palette: &mut Vec<&'static str>, key: &'static str) {
-    let rank = |k: &str| toolbar::CUSTOMIZABLE.iter().position(|e| e.key == k).unwrap_or(usize::MAX);
-    let at = palette.iter().position(|k| rank(k) > rank(key)).unwrap_or(palette.len());
-    palette.insert(at, key);
 }
 
 /// Push/pop the drawing state around a clip, on the context `drawRect:` is running in — there is no
@@ -689,16 +817,18 @@ fn clip(r: NSRect) {
 }
 
 fn contains(r: NSRect, p: NSPoint) -> bool {
-    p.x >= r.origin.x
-        && p.x <= r.origin.x + r.size.width
-        && p.y >= r.origin.y
-        && p.y <= r.origin.y + r.size.height
+    p.x >= r.origin.x && p.x <= r.origin.x + r.size.width && p.y >= r.origin.y && p.y <= r.origin.y + r.size.height
 }
 
 /// `r` shrunk by `d` on every side — a stroke is centered on its path, so a border drawn on the
 /// rect's own bounds would be half outside it.
 fn inset(r: NSRect, d: f64) -> NSRect {
-    rect(r.origin.x + d, r.origin.y + d, r.size.width - 2.0 * d, r.size.height - 2.0 * d)
+    rect(
+        r.origin.x + d,
+        r.origin.y + d,
+        r.size.width - 2.0 * d,
+        r.size.height - 2.0 * d,
+    )
 }
 
 /// A line of the panel's own text — system label colors, unlike a row's contents, which are the
@@ -715,4 +845,53 @@ fn draw_centered(text: &str, r: NSRect, font: &Retained<NSFont>, color: &Retaine
     let sz = unsafe { s.sizeWithAttributes(Some(&attrs)) };
     let x = r.origin.x + (r.size.width - sz.width) / 2.0;
     unsafe { s.drawAtPoint_withAttributes(NSPoint::new(x.round(), r.origin.y), Some(&attrs)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_moves_use_indices_after_removing_the_source() {
+        let mut row = vec!["claude", "codex"];
+        assert!(edit_row(&mut row, 0, "gemini", DropAt::Insert(0, usize::MAX)));
+        assert!(edit_row(&mut row, 0, "claude", DropAt::Insert(0, 2)));
+        assert_eq!(row, ["codex", "gemini", "claude"]);
+        assert!(!edit_row(&mut row, 0, "claude", DropAt::Insert(0, 2)));
+        assert!(edit_row(&mut row, 0, "gemini", DropAt::Remove));
+        assert_eq!(row, ["codex", "claude"]);
+    }
+
+    #[test]
+    fn invalid_drops_preserve_the_toolbar() {
+        let mut row = vec!["copy"];
+        for target in [DropAt::Insert(0, 0), DropAt::Cancel] {
+            assert!(!edit_row(&mut row, 1, "copy", target));
+        }
+        assert!(!edit_row(&mut row, 1, "paste", DropAt::Remove));
+        assert_eq!(row, ["copy"]);
+        assert!(edit_row(&mut row, 1, "copy", DropAt::Remove));
+        assert!(row.is_empty());
+        assert!(edit_row(&mut row, 1, "paste", DropAt::Insert(1, 0)));
+        assert_eq!(row, ["paste"]);
+    }
+
+    #[test]
+    fn undo_restores_hidden_keys_and_a_new_edit_invalidates_redo() {
+        let mut h = History::default();
+        let before = Layout {
+            order: vec!["copy".into()],
+            hidden: vec!["future".into()],
+        };
+        let after = Layout {
+            order: vec![],
+            hidden: vec![],
+        };
+        h.record(before.clone());
+        assert!(h.step(after.clone(), false) == Some(before.clone()));
+        assert!(h.step(before.clone(), true) == Some(after.clone()));
+        assert!(h.step(after.clone(), false) == Some(before.clone()));
+        h.record(before);
+        assert!(h.step(after, true).is_none());
+    }
 }

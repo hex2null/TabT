@@ -16,10 +16,10 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::Retained;
 use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{NSEvent, NSFont, NSRectFill, NSStringDrawing, NSView};
-use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSString};
+use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSRect, NSString};
 
 use crate::theme;
-use crate::view::{make_attrs, ns_color, ns_color_bg};
+use crate::view::{draw_truncated, make_attrs, ns_color, ns_color_bg, rect};
 
 pub const HEADER_H: f64 = 44.0; // fallback band height, used until the window can report the real
                                 // one — with a toolbar attached that height is the system's, see
@@ -34,6 +34,7 @@ pub struct HeaderIvars {
     // Left inset for the title. When the sidebar is collapsed the traffic lights + toggle
     // sit at the window's top-left over this pane, so the title must clear them.
     left_inset: Cell<f64>,
+    right_inset: Cell<f64>,
     // Centerline the title sits on, measured down from this view's top. The controller sets it to
     // the same value the traffic lights and the collapse toggle use, so the top strip reads as one
     // line — it shifts with the sidebar card, which is inset from the window's top edge.
@@ -95,6 +96,7 @@ impl HeaderView {
             font_sub,
             meta: RefCell::new(String::new()),
             left_inset: Cell::new(16.0),
+            right_inset: Cell::new(16.0),
             center_y: Cell::new(HEADER_H / 2.0),
         });
         unsafe { msg_send_id![super(this), initWithFrame: frame] }
@@ -121,6 +123,12 @@ impl HeaderView {
     pub fn set_left_inset(&self, x: f64) {
         if self.ivars().left_inset.get() != x {
             self.ivars().left_inset.set(x);
+            unsafe { self.setNeedsDisplay(true) };
+        }
+    }
+
+    pub fn set_right_inset(&self, width: f64) {
+        if self.ivars().right_inset.replace(width) != width {
             unsafe { self.setNeedsDisplay(true) };
         }
     }
@@ -152,13 +160,14 @@ impl HeaderView {
         let name_attrs = make_attrs(&self.ivars().font, Some(&ns_color(t.fg)));
         let name = NSString::from_str(&title);
         let cy = self.ivars().center_y.get();
-        unsafe { name.drawAtPoint_withAttributes(NSPoint::new(lx, cy - 8.0), Some(&name_attrs)) };
+        let available = b.size.width - lx - self.ivars().right_inset.get();
+        if available < 16.0 { return; }
+        draw_truncated(&title, rect(lx, cy - 8.0, available, 17.0), &self.ivars().font, t.fg);
         let name_w = unsafe { name.sizeWithAttributes(Some(&name_attrs)).width };
-
-        // Meta string after the name (dimmed toward the background): the session's directory and
-        // shell, or that it has ended. Was a hard-coded "~ · zsh" until the app tracked either.
-        let meta_attrs = make_attrs(&self.ivars().font_sub, Some(&ns_color(theme::mix(t.fg, t.bg, 0.50))));
-        let meta = NSString::from_str(&self.ivars().meta.borrow());
-        unsafe { meta.drawAtPoint_withAttributes(NSPoint::new(lx + name_w + 10.0, cy - 7.5), Some(&meta_attrs)) };
+        let remaining = available - name_w - 10.0;
+        if remaining >= 40.0 {
+            draw_truncated(&self.ivars().meta.borrow(), rect(lx + name_w + 10.0, cy - 7.5, remaining, 16.0),
+                &self.ivars().font_sub, theme::mix(t.fg, t.bg, 0.50));
+        }
     }
 }

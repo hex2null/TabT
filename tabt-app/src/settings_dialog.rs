@@ -35,31 +35,18 @@ use crate::settings;
 use crate::theme_grid::ThemeGrid;
 use crate::toolbar_editor::ToolbarEditor;
 
-/// Window content width. The panes are the same, less `MARGIN` on each side. Sized for the Toolbar
-/// pane, which draws the window's own title bar at 1:1 and therefore needs room for the whole run
-/// of buttons *plus* the traffic lights and the title beside them; the theme grid (two preview
-/// cards) and the control rows both want less and simply spread out.
+/// Seven catalog tiles fit across the toolbar editor at this width.
 const W: f64 = 640.0;
 /// Gap between the window edge and the tab view.
 const MARGIN: f64 = 12.0;
 /// Vertical distance between two rows.
 const ROW_H: f64 = 38.0;
-/// Height of every pane's content area — one size for all of them, so switching tabs never
-/// resizes the window. Set by the Toolbar pane's worst case: its two rows, plus a palette holding
-/// every button (all of them dragged out), plus the Restore Defaults row. That pane is drawn into a
-/// fixed frame and a palette taller than it is clipped rather than scrolled, so the size has to be
-/// the worst case and not the usual one. The theme grid scrolls and the control panes hold less, so
-/// both simply use what they need of it.
-///
-/// It grew when the palette split per group: the tiles still wrap into the same three rows, but the
-/// two halves wrap *independently* and each carries a label, so the worst case gained two headings
-/// and the gap between them. The previous value fit the old worst case to the point — it was exactly
-/// `PANE_H - RESET_H` — so there was nothing left to absorb them, and the last tile row came out
-/// from under the clip on top of the Restore Defaults button.
+/// Fixed across all panes. The toolbar needs two preview rows, three
+/// catalog rows and the footer controls.
 const PANE_H: f64 = 508.0;
 /// Gap between the top of a pane and its first row.
 const PANE_TOP: f64 = 20.0;
-/// Room the Toolbar pane leaves at its bottom for the Restore Defaults button.
+/// Reserved height for Restore Defaults, Undo and Redo.
 const RESET_H: f64 = 40.0;
 
 /// The panes, in order — the segmented switcher's labels and the tab view's items.
@@ -114,6 +101,7 @@ pub struct DialogIvars {
     controller: Cell<*const AppController>,
     window: RefCell<Option<Retained<NSWindow>>>,
     tabs: RefCell<Option<Retained<NSTabView>>>,
+    switcher: RefCell<Option<Retained<NSSegmentedControl>>>,
     theme_grid: RefCell<Option<Retained<ThemeGrid>>>,
     last_counts: Cell<Option<(usize, usize, usize)>>,
     session_counts: RefCell<Option<Retained<NSTextField>>>,
@@ -177,12 +165,28 @@ declare_class!(
         /// the shell field is still committed.
         #[method(cancelPanel:)]
         fn cancel_panel(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().toolbar_editor.borrow().as_ref().is_some_and(|e| e.cancel_drag()) {
+                return;
+            }
             if let Some(w) = self.ivars().window.borrow().as_ref() {
                 unsafe { w.performClose(None) };
             }
         }
 
-        /// Toolbar → Restore Defaults: every button back, in the built-in order.
+        #[method(undoToolbar:)]
+        fn undo_toolbar(&self, _sender: &NSButton) {
+            if let Some(editor) = self.ivars().toolbar_editor.borrow().as_ref() {
+                editor.step_history(false);
+            }
+        }
+
+        #[method(redoToolbar:)]
+        fn redo_toolbar(&self, _sender: &NSButton) {
+            if let Some(editor) = self.ivars().toolbar_editor.borrow().as_ref() {
+                editor.step_history(true);
+            }
+        }
+
         #[method(restoreToolbar:)]
         fn restore_toolbar(&self, _sender: &NSButton) {
             if let Some(e) = self.ivars().toolbar_editor.borrow().as_ref() {
@@ -304,6 +308,7 @@ impl SettingsDialog {
             controller: Cell::new(std::ptr::null()),
             window: RefCell::new(None),
             tabs: RefCell::new(None),
+            switcher: RefCell::new(None),
             theme_grid: RefCell::new(None),
             last_counts: Cell::new(None),
             session_counts: RefCell::new(None),
@@ -445,6 +450,7 @@ impl SettingsDialog {
             seg.setFrame(NSRect::new(NSPoint::new((W - SWITCHER_W) / 2.0, y), NSSize::new(SWITCHER_W, 24.0)));
             content.addSubview(&seg);
         }
+        *self.ivars().switcher.borrow_mut() = Some(seg);
         *self.ivars().tabs.borrow_mut() = Some(tabs.clone());
 
         // No explicit Done button: the window's title-bar close button dismisses the panel.
@@ -578,12 +584,15 @@ impl SettingsDialog {
     }
 
     /// Shell: which shell to run, and where a new tab starts.
-    /// Toolbar: the customizer — a full-size picture of the band with the buttons in it, and the
-    /// ones that are out below (`toolbar_editor.rs`).
-    ///
-    /// The editor is self-drawn and top-down, so it is mounted flush with the top of the pane and
-    /// sized by its own `height()`; the only standard control here is the Restore Defaults button
-    /// under it, on the pane's own bottom edge.
+    pub fn select_toolbar(&self) {
+        if let (Some(seg), Some(tabs)) = (self.ivars().switcher.borrow().as_ref(), self.ivars().tabs.borrow().as_ref()) {
+            unsafe {
+                seg.setSelectedSegment(2);
+                tabs.selectTabViewItemAtIndex(2);
+            }
+        }
+    }
+
     fn build_toolbar(&self, pane_w: f64, mtm: MainThreadMarker) -> Retained<NSView> {
         let pane = new_pane(pane_w, mtm);
         let editor = ToolbarEditor::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pane_w, PANE_H)));
@@ -613,6 +622,25 @@ impl SettingsDialog {
             reset.setFrame(NSRect::new(NSPoint::new(crate::toolbar_editor::PAD_X - 6.0, 8.0), NSSize::new(150.0, 24.0)));
             pane.addSubview(&reset);
         }
+        let history_button = |title: &str, action, right: f64| unsafe {
+            let button = NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(title), Some(self), Some(action), mtm,
+            );
+            button.setFrame(NSRect::new(NSPoint::new(right - 80.0, 8.0), NSSize::new(80.0, 24.0)));
+            pane.addSubview(&button);
+            button
+        };
+        let right = pane_w - crate::toolbar_editor::PAD_X + 6.0;
+        let undo = history_button("Undo", sel!(undoToolbar:), right - 82.0);
+        let redo = history_button("Redo", sel!(redoToolbar:), right);
+        unsafe {
+            use objc2_app_kit::NSEventModifierFlags as Flags;
+            undo.setKeyEquivalent(&NSString::from_str("z"));
+            undo.setKeyEquivalentModifierMask(Flags::NSEventModifierFlagCommand);
+            redo.setKeyEquivalent(&NSString::from_str("Z"));
+            redo.setKeyEquivalentModifierMask(Flags::NSEventModifierFlagCommand | Flags::NSEventModifierFlagShift);
+        }
+        editor.bind_buttons([undo, redo]);
         *self.ivars().toolbar_editor.borrow_mut() = Some(editor);
         pane
     }

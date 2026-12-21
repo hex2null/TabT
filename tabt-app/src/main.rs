@@ -9,6 +9,7 @@
 
 #![allow(unexpected_cfgs)] // the objc2 macros trigger this lint on some versions
 
+mod agent;
 mod app;
 mod branding;
 mod card;

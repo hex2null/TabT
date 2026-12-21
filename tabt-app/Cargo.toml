@@ -1,6 +1,6 @@
 [package]
 name = "tabt-app"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 
@@ -51,6 +51,7 @@ objc2-app-kit = { version = "0.2", features = [
     "NSFont",
     "NSFontDescriptor",
     "NSColor",
+    "NSColorSpace",
     "NSPopUpButton",
     "NSStepper",
     "NSSlider",

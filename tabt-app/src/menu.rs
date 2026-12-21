@@ -126,6 +126,17 @@ declare_class!(
         fn rename_session(&self, _s: Option<&AnyObject>) {
             self.with(|c| c.rename_active_tab());
         }
+        #[method(navigateTab:)]
+        fn navigate_tab(&self, sender: &NSMenuItem) {
+            use crate::sidebar::Navigation;
+            let action = match unsafe { sender.tag() } {
+                -1 => Navigation::Previous,
+                -2 => Navigation::Next,
+                -3 => Navigation::Attention,
+                n => Navigation::Number(n as usize),
+            };
+            self.with(|c| c.navigate(action));
+        }
         #[method(lastSession:)]
         fn last_session(&self, _s: Option<&AnyObject>) {
             self.with(|c| c.select_recent_tab());
@@ -198,6 +209,10 @@ declare_class!(
         fn find_session(&self, _s: Option<&AnyObject>) {
             self.with(|c| c.focus_search());
         }
+        #[method(editToolbarLayout:)]
+        fn edit_toolbar_layout(&self, _s: Option<&AnyObject>) {
+            self.with(|c| c.customize_toolbar());
+        }
         #[method(openSettings:)]
         fn open_settings(&self, _s: Option<&AnyObject>) {
             self.with(|c| c.open_settings());
@@ -237,7 +252,15 @@ declare_class!(
         // then resets them. Re-apply once the window is shown/keyed so they land centered on first launch.
         #[method(windowDidBecomeKey:)]
         fn window_did_become_key(&self, _n: Option<&AnyObject>) {
-            self.with(|c| c.sync_top_strip());
+            self.with(|c| {
+                c.sync_top_strip();
+                c.window_focus_changed(true);
+            });
+        }
+
+        #[method(windowDidResignKey:)]
+        fn window_did_resign_key(&self, _n: Option<&AnyObject>) {
+            self.with(|c| c.window_focus_changed(false));
         }
 
         #[method(windowDidExpose:)]
@@ -301,13 +324,19 @@ fn add_mods(
     target: Option<&MenuTarget>,
     key: &str,
     mods: Option<NSEventModifierFlags>,
-) {
+) -> Retained<NSMenuItem> {
+    // AppKit matches shifted letters against the uppercase event character.
+    let key = if mods.is_some_and(|m| m.contains(NSEventModifierFlags::NSEventModifierFlagShift)) {
+        NSString::from_str(&key.to_ascii_uppercase())
+    } else {
+        NSString::from_str(key)
+    };
     let item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc(),
             &NSString::from_str(title),
             action,
-            &NSString::from_str(key),
+            &key,
         )
     };
     if let Some(t) = target {
@@ -324,6 +353,7 @@ fn add_mods(
     // ragged; clearing it keeps every menu a plain list of titles.
     unsafe { item.setImage(None) };
     menu.addItem(&item);
+    item
 }
 
 /// Creates a top-level submenu and attaches it to the menu bar, returning the submenu so more items can be added.
@@ -378,6 +408,22 @@ pub fn build_menu(mtm: MainThreadMarker, app: &NSApplication, target: &MenuTarge
     add(mtm, &shell, "Last Session", Some(sel!(lastSession:)), Some(target), "`", false);
     add(mtm, &shell, "Close Tab", Some(sel!(closeTab:)), Some(target), "w", false);
 
+    let tabs = submenu(mtm, &menubar, "Tabs", target);
+    let cmd = NSEventModifierFlags::NSEventModifierFlagCommand;
+    let arrows = cmd | NSEventModifierFlags::NSEventModifierFlagOption;
+    let shift = cmd | NSEventModifierFlags::NSEventModifierFlagShift;
+    let navigate = |title: &str, key: &str, mods, tag| {
+        let item = add_mods(mtm, &tabs, title, Some(sel!(navigateTab:)), Some(target), key, Some(mods));
+        unsafe { item.setTag(tag) };
+    };
+    navigate("Previous Tab", "\u{f702}", arrows, -1);
+    navigate("Next Tab", "\u{f703}", arrows, -2);
+    navigate("Next Alert or Unread Tab", "u", shift, -3);
+    tabs.addItem(&NSMenuItem::separatorItem(mtm));
+    for n in 1..=9 {
+        navigate(&format!("Select Tab {n}"), &n.to_string(), cmd, n);
+    }
+
     // ---- Edit (target=nil → first responder TermView) ----
     let edit = submenu(mtm, &menubar, "Edit", target);
     add(mtm, &edit, "Undo", Some(sel!(undo:)), None, "z", false);
@@ -392,6 +438,7 @@ pub fn build_menu(mtm: MainThreadMarker, app: &NSApplication, target: &MenuTarge
     // ---- View (color/font and other settings have been merged into the sidebar's bottom "Settings"; only zoom shortcuts remain here) ----
     let view = submenu(mtm, &menubar, "View", target);
     add(mtm, &view, "Toggle Full Markdown Preview", Some(sel!(toggleMarkdownPreview:)), Some(target), "", false);
+    add(mtm, &view, "Customize Toolbar…", Some(sel!(editToolbarLayout:)), Some(target), "", false);
     add(mtm, &view, "Toggle Sidebar", Some(sel!(toggleSidebar:)), Some(target), "b", false);
     // ⌃↩ — opens the context menu of the hovered sidebar row, else the active tab's.
     add_mods(

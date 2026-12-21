@@ -26,10 +26,10 @@ self-drawn sidebar, and a dependency-free VT/ANSI core. macOS 12 or later.
 - **Settings** (⌘,) — *Theme* (a grid of live preview cards), *Appearance* (9 monospace fonts, size,
   sidebar side, padding, opacity), *Toolbar*, *Terminal* (cursor, blink, scrollback), *Shell*.
   Applied live, saved at once.
-- **A toolbar you arrange by dragging it** — AI launchers (Claude and Codex out of the box; Gemini,
-  Aider and Cursor in the palette) that type their command and press Return, plus session actions:
-  clear, screenshot, export text, reveal in Finder, and more. The *Toolbar* settings pane is the
-  toolbar itself, at full size: drag a button to reorder it, or out of its row to put it away.
+- **Customizable toolbar** — choose **View → Customize Toolbar…** or **Settings → Toolbar**.
+  Click a tool to toggle it. Checked tools appear in the toolbar. Drag icons within their group
+  to reorder them or drag an icon off the preview to remove it. Changes are saved immediately.
+  Undo (⌘Z) and Redo (⇧⌘Z) also cover Restore Defaults.
 - **Mouse support in TUIs** — clicks, drags and the wheel reported to vim/tmux/htop/lazygit in both
   the legacy and SGR encodings; hold ⇧ to select text instead.
 - **VT/ANSI core** — SGR colors and attributes, cursor/scroll/erase, alternate screen, DEC private
@@ -83,10 +83,27 @@ the editor. Press ⌘S to save, or ⌘W to close the selected document.
 In **Settings → Files**, choose **Set TabT as Default…** to open all Markdown files
 (`.md` and `.markdown`) with TabT in macOS. The development build registers TabT Dev instead.
 
+## Agent sessions
+
+TabT recognizes local Codex and Claude Code executables. Press ⇧Return for a new line
+and Return to submit. Apps that enable focus reporting receive tab and window focus changes.
+
+A green icon indicates work in progress. A yellow pause icon marks a pause or confirmation
+prompt, a red warning marks a reported error, and a dimmed cross marks an ended shell.
+Custom tab colors stay visible with a small status dot. Agent activity is estimated from
+terminal progress reports, title animation and common English prompts near the bottom of
+the screen. Remote sessions and wrappers may appear as regular foreground jobs.
+
+A collapsed folder turns blue for unread output and shows a bell for alerts. ⇧⌘U jumps
+to a waiting session, error or bell first, then to unread output. Tab shortcuts follow
+sidebar order, including collapsed groups and documents. A search limits them to matches.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action | | Shortcut | Action |
 |---|---|---|---|---|
+| ⌥⌘← / ⌥⌘→ | Previous / next tab | | ⌘1–9 | Select tab by position |
+| ⇧⌘U | Next alert or unread tab | | ⇧Return | New line in Codex or Claude |
 | ⌘T | New terminal | | ⌘F | Search sessions |
 | ⇧⌘N | New group | | ⌘B | Toggle sidebar |
 | ⌘W | Close tab | | ⌘K | Clear screen |
@@ -96,7 +113,7 @@ In **Settings → Files**, choose **Set TabT as Default…** to open all Markdow
 | ⇧⌘S | Export session text | | ⌘` | Last session |
 
 Also: double-click the header to zoom the window, double-click a tab/group name to rename it, click
-a session's icon to set its color.
+a session's icon to set its color, or middle-click a tab to close it.
 
 ## Development
 

@@ -8,6 +8,8 @@
 
 mod transfer;
 
+use crate::agent::{Agent, Status};
+
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::unix::io::RawFd;
@@ -98,6 +100,9 @@ struct Tab {
     /// none, which is the common case — a stock zsh on macOS never sets one.
     osc_title: String,
     title_job: Option<libc::pid_t>,
+    foreground: Option<libc::pid_t>,
+    agent: Option<Agent>,
+    status: Status,
     progress: Option<(libc::pid_t, tabt_core::Progress)>,
     dot: u8,      // tab color index (0 = default/auto; 1..=8 = a slot of the theme's palette, see sidebar::dot_colors)
     locked: bool, // locked tabs are protected from being closed by the user (⌘W / the tab menu)
@@ -142,9 +147,27 @@ impl Tab {
         }
     }
 
+    fn job_status(&self) -> Status {
+        if self.foreground.is_none() { return Status::Idle; }
+        let screen = self.agent.map(|_| self.view.grid());
+        Status::sample(self.progress.map(|(_, value)| value), screen.as_deref())
+    }
+
+    fn mark_seen(&mut self) {
+        self.activity = false;
+        self.bell = false;
+        self.view.take_bell();
+        if self.agent.is_some() {
+            self.status = self.job_status();
+        }
+        self.last_seq = self.view.output_seq();
+    }
+
     fn live_title(&self) -> String {
         let name = self.display_title();
-        let mut label = if self.pinned && self.title_job.is_some() && !self.osc_title.is_empty() && self.osc_title != name {
+        let mut label = if let Some(agent) = self.agent {
+            agent.label(&name, self.pinned, || abbreviate_dir(&self.cwd()))
+        } else if self.pinned && self.title_job.is_some() && !self.osc_title.is_empty() && self.osc_title != name {
             format!("{} · {name}", self.osc_title)
         } else {
             name
@@ -242,6 +265,20 @@ struct Model {
 }
 
 impl Model {
+    // Sample both sides of the switch. Output already visible before the next
+    // timer tick must not turn into an unread mark on the outgoing tab.
+    fn switch_active(&mut self, next: Option<u64>) {
+        for tab in &mut self.tabs {
+            if Some(tab.id) == next {
+                tab.mark_seen();
+                tab.primed = true;
+            } else if Some(tab.id) == self.active {
+                tab.mark_seen();
+            }
+        }
+        self.active = next;
+    }
+
     /// Every group, in list order. A group's position in *this* sequence — its ordinal — is the
     /// `gi` the rest of the app speaks in (`Press::Group`, the group menus, `rename_group`,
     /// `layout.conf`'s section order), so nothing outside this block had to learn about item
@@ -394,7 +431,7 @@ pub struct TabSnap {
     pub title: String,
     pub dot: u8,      // status-dot color index (0 = default/auto)
     pub locked: bool, // protected from user-initiated close
-    pub state: SessionState,
+    pub state: Status,
     pub activity: bool, // unseen output
     pub bell: bool,     // unseen BEL
     /// Absolute working directory; "" only if the shell never started. Not drawn — the sidebar
@@ -915,6 +952,10 @@ impl AppController {
     /// coordinates on each of those, so they have to be re-placed after it.
     pub fn sync_top_strip(&self) {
         self.reposition_traffic_lights();
+        // A right-docked sidebar may already cover part of the reserved width.
+        let frame = self.host.frame();
+        let gap = self.content_width() - frame.origin.x - frame.size.width;
+        self.header.set_right_inset((self.toolbar.trailing_width() - gap).max(12.0));
     }
 
     /// Put the window where it was left, or center it when there is nothing to restore.
@@ -998,7 +1039,7 @@ impl AppController {
             // between selecting a dormant tab and its shell starting.
             Some(t) if t.state == SessionState::Dormant => home_relative(&t.cwd()),
             Some(t) => {
-                let shell = t.shell.rsplit('/').next().unwrap_or(&t.shell);
+                let shell = t.agent.map(Agent::name).unwrap_or_else(|| t.shell.rsplit('/').next().unwrap_or(&t.shell));
                 format!("{} · {}", home_relative(&t.cwd()), shell)
             }
             None => self.document_label(true).unwrap_or_default(),
@@ -1189,6 +1230,9 @@ impl AppController {
             osc_title: String::new(),
             title_job: None,
             progress: None,
+            foreground: None,
+            agent: None,
+            status: Status::Idle,
             dot,
             locked,
             view: v,
@@ -1251,7 +1295,7 @@ impl AppController {
                 doc.cwd = path;
             } else if activate {
                 docs.push(TabSnap { id, title, cwd: path, dot: 0, locked: false,
-                    state: SessionState::Idle, activity: false, bell: false });
+                    state: Status::Idle, activity: false, bell: false });
             }
         }
         if activate {
@@ -1287,7 +1331,7 @@ impl AppController {
         if documents::is_document(id) {
             if !self.documents.borrow().iter().any(|d| d.id == id) { return; }
             if previous != Some(id) { self.prev_active.set(previous); }
-            self.model.borrow_mut().active = None;
+            self.model.borrow_mut().switch_active(None);
             self.active_document.set(Some(id));
             unsafe {
                 self.placeholder.removeFromSuperview();
@@ -1308,16 +1352,7 @@ impl AppController {
             if m.active != Some(id) {
                 self.prev_active.set(previous);
             }
-            m.active = Some(id);
-            // Looking at a session is what "seen" means, so its marks clear here. `last_seq` is
-            // resynced at the same time: without that, output produced while it was in the
-            // background would re-mark it on the very next sample.
-            if let Some(t) = m.tabs.iter_mut().find(|t| t.id == id) {
-                t.activity = false;
-                t.bell = false;
-                t.last_seq = t.view.output_seq();
-                t.primed = true; // selecting is a reading too, so the sampler must not re-baseline
-            }
+            m.switch_active(Some(id));
             // A collapsed group hides its tabs, so the tab just made active would have no row in
             // the sidebar and keystrokes would go to a terminal nothing marks as selected. The rule
             // lives here rather than at the callers because every path that activates a tab — new
@@ -1354,6 +1389,10 @@ impl AppController {
         }
     }
 
+    pub fn navigate(&self, action: crate::sidebar::Navigation) {
+        self.sidebar.navigate(action);
+    }
+
     /// Click the already-selected tab → deselect it; any other tab → select it.
     pub fn toggle_select(&self, id: u64) {
         if self.model.borrow().active == Some(id) {
@@ -1372,7 +1411,7 @@ impl AppController {
             if m.active.is_none() {
                 return;
             }
-            m.active = None;
+            m.switch_active(None);
             // layout_active() early-returns without an active tab, so unmount the views here.
             for t in &m.tabs {
                 unsafe { t.view.removeFromSuperview() };
@@ -1705,6 +1744,9 @@ impl AppController {
                 t.view.clear_title();
             }
             t.progress = None;
+            t.foreground = None;
+            t.agent = None;
+            t.status = Status::Ended;
             // The view keeps its own copy of both facts, and this is the one path that can reach
             // here without it already knowing: a shell that exits on its own comes through
             // `TermView::mark_ended`, which sets the flag before calling this, but `restart_active_tab`
@@ -1795,6 +1837,9 @@ impl AppController {
                     // blank forever: the restart appears to do nothing at all.
                     t.view.restart(fd, cols, rows);
                     t.reader = Some(view::attach_reader(&t.view));
+                    t.status = Status::Idle;
+                    t.activity = false;
+                    t.bell = false;
                     t.state = SessionState::Idle; // a fresh shell comes up at its prompt
                 }
                 None => {
@@ -2024,7 +2069,7 @@ impl AppController {
                     title: t.live_title(),
                     dot: t.dot,
                     locked: t.locked,
-                    state: t.state,
+                    state: t.status,
                     activity: t.activity,
                     bell: t.bell,
                     cwd: t.cwd(),
@@ -2126,7 +2171,7 @@ impl AppController {
     fn sample_states(&self) {
         let changed = {
             let mut m = self.model.borrow_mut();
-            let active = m.active;
+            let active = m.active.filter(|_| self.window.isKeyWindow());
             let mut changed = false;
             for t in &mut m.tabs {
                 // A tab with no shell yet has nothing to sample and nothing to say. It must be
@@ -2150,6 +2195,12 @@ impl AppController {
                 // An ended session costs nothing to classify: `end_tab_session` closes the fd and
                 // sets shell_pid to -1, so there is no syscall left to make.
                 let job = pty::foreground_job(t.master_fd, t.shell_pid);
+                let job_changed = job != t.foreground;
+                if job_changed {
+                    t.foreground = job;
+                    t.agent = job.and_then(Agent::detect);
+                    changed = true;
+                }
                 if t.title_job.is_some() && t.title_job != job {
                     t.title_job = None;
                     t.osc_title.clear();
@@ -2161,9 +2212,12 @@ impl AppController {
                     Some(value) => job.map(|pid| (pid, value)),
                     None => t.progress.filter(|(pid, _)| Some(*pid) == job),
                 };
-                if progress != t.progress {
+                let previous = t.status;
+                let progress_changed = progress != t.progress;
+                if job_changed || progress_changed || (t.agent.is_some() && seq != t.last_seq) {
                     t.progress = progress;
-                    changed = true;
+                    t.status = t.job_status();
+                    changed |= progress_changed || previous != t.status;
                 }
                 let now = if t.master_fd < 0 {
                     SessionState::Ended
@@ -2185,10 +2239,15 @@ impl AppController {
                 // silence and the prompt itself arrives as "new output" one tick later. Until then
                 // `last_seq` still tracks, so the start-up chatter is swallowed rather than
                 // arriving in a lump the moment the tab primes.
-                let quiet = seq == t.last_seq;
+                // A spinner or cursor redraw is not an unread agent response.
+                let quiet = if t.agent.is_some() {
+                    previous == t.status || t.status == Status::Running || job_changed
+                } else {
+                    seq == t.last_seq
+                };
                 t.last_seq = seq;
                 if !t.primed {
-                    t.primed = quiet && now != SessionState::Running;
+                    t.primed = t.agent.is_some() || (quiet && now != SessionState::Running);
                 } else if !quiet && background && !t.activity {
                     t.activity = true;
                     changed = true;
@@ -2331,6 +2390,20 @@ impl AppController {
         unsafe { self.sidebar.setNeedsDisplay(true) };
     }
 
+    pub fn window_focus_changed(&self, key: bool) {
+        let Ok(mut m) = self.model.try_borrow_mut() else { return };
+        let active = m.active;
+        if let Some(tab) = m.tabs.iter_mut().find(|t| Some(t.id) == active) {
+            tab.view.window_focus_changed(key);
+            let old = tab.status;
+            let unread = tab.bell || tab.activity;
+            tab.mark_seen();
+            if unread || old != tab.status {
+                self.refresh_sidebar();
+            }
+        }
+    }
+
     /// Hand keyboard focus back to the current active terminal (used when exiting sidebar search).
     pub fn focus_terminal(&self) {
         if self.active_document.get().is_some() {
@@ -2384,6 +2457,13 @@ impl AppController {
         }
         let d = self.settings_dialog.borrow();
         d.as_ref().unwrap().show(self.mtm);
+    }
+
+    pub fn customize_toolbar(&self) {
+        self.open_settings();
+        if let Some(dialog) = self.settings_dialog.borrow().as_ref() {
+            dialog.select_toolbar();
+        }
     }
 
     /// ⌘W: close the active tab but keep the app running even if it was the last one.
@@ -2453,6 +2533,7 @@ impl AppController {
         settings::set_toolbar_order(order);
         settings::set_toolbar_hidden(hidden);
         self.toolbar.rebuild();
+        self.sync_top_strip();
         self.save();
     }
 

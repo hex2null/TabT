@@ -86,6 +86,7 @@ pub type MetaFn = fn(*const c_void, u64);
 
 pub struct TermViewIvars {
     grid: RefCell<Grid>,
+    focused: Cell<bool>,
     // Mutable: `restart()` swaps in a fresh fd after the previous shell has ended.
     master_fd: Cell<RawFd>,
     // Font/metrics come from the global crate::settings (changing the font takes effect immediately for all terminals).
@@ -167,6 +168,18 @@ declare_class!(
         // Let the view become first responder so it can receive keyDown.
         #[method(acceptsFirstResponder)]
         fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[method(becomeFirstResponder)]
+        fn become_first_responder(&self) -> bool {
+            self.report_focus(self.window().is_some_and(|w| w.isKeyWindow()));
+            true
+        }
+
+        #[method(resignFirstResponder)]
+        fn resign_first_responder(&self) -> bool {
+            self.report_focus(false);
             true
         }
 
@@ -591,6 +604,7 @@ impl TermView {
         let this = mtm.alloc();
         let this = this.set_ivars(TermViewIvars {
             grid: RefCell::new(Grid::new(cols, rows)),
+            focused: Cell::new(false),
             master_fd: Cell::new(master_fd),
             tab_id: Cell::new(0),
             close_ctx: Cell::new(std::ptr::null()),
@@ -613,7 +627,7 @@ impl TermView {
         unsafe { msg_send_id![super(this), initWithFrame: frame] }
     }
 
-    pub fn transfer_grid(&self) -> std::cell::Ref<'_, Grid> {
+    pub fn grid(&self) -> std::cell::Ref<'_, Grid> {
         self.ivars().grid.borrow()
     }
 
@@ -683,7 +697,7 @@ impl TermView {
 
     /// The shell's last reported title (OSC 0/1/2); empty when it has never set one.
     pub fn title(&self) -> String {
-        self.ivars().grid.borrow().title().to_string()
+        crate::agent::stable_title(self.ivars().grid.borrow().title()).to_string()
     }
 
     /// Send bytes to the shell as if they had been typed — the toolbar's and menu's session actions
@@ -723,7 +737,8 @@ impl TermView {
     fn notify_meta_if_changed(&self) {
         let (title_changed, cwd_changed) = {
             let grid = self.ivars().grid.borrow();
-            (*self.ivars().last_title.borrow() != grid.title(), *self.ivars().last_cwd.borrow() != grid.cwd())
+            let title = crate::agent::stable_title(grid.title());
+            (*self.ivars().last_title.borrow() != title, *self.ivars().last_cwd.borrow() != grid.cwd())
         };
         if !title_changed && !cwd_changed {
             return;
@@ -731,7 +746,7 @@ impl TermView {
         {
             let grid = self.ivars().grid.borrow();
             if title_changed {
-                *self.ivars().last_title.borrow_mut() = grid.title().to_string();
+                *self.ivars().last_title.borrow_mut() = crate::agent::stable_title(grid.title()).to_string();
             }
             if cwd_changed {
                 *self.ivars().last_cwd.borrow_mut() = grid.cwd().to_string();
@@ -804,6 +819,12 @@ impl TermView {
         unsafe { self.setNeedsDisplay(true) };
     }
 
+    // Check at key time so switching back to a shell cannot leak CSI-u into its prompt.
+    fn agent_in_foreground(&self) -> bool {
+        let pid = unsafe { libc::tcgetpgrp(self.ivars().master_fd.get()) };
+        pid > 0 && crate::agent::Agent::detect(pid).is_some()
+    }
+
     /// Map a key event to a terminal byte sequence. Returning None means it is not a special key,
     /// handing it to the text input system for the normal text path. Arrow keys and Home/End are
     /// affected by DECCKM: in application cursor keys mode send `ESC O x`, otherwise `ESC [ x`.
@@ -823,6 +844,7 @@ impl TermView {
             121 => b"\x1b[6~",                              // PageDown
             117 => b"\x1b[3~",                              // Forward Delete
             48 => if shift { b"\x1b[Z" } else { b"\t" },    // Tab / ⇧Tab (CBT back-tab)
+            36 | 76 if shift && self.agent_in_foreground() => b"\x1b[13;2u",
             36 | 76 => b"\r",                               // Return / keypad Enter
             51 => b"\x7f",                                  // Delete (Backspace) → DEL
             53 => b"\x1b",                                  // Escape
@@ -917,6 +939,20 @@ impl TermView {
         }
     }
 
+    fn report_focus(&self, focused: bool) {
+        if self.ivars().focused.replace(focused) != focused {
+            let bytes = self.ivars().grid.borrow().focus_report(focused);
+            self.write_report(bytes);
+        }
+    }
+
+    pub fn window_focus_changed(&self, key: bool) {
+        let responder = self.window().and_then(|w| w.firstResponder());
+        self.report_focus(key && responder.is_some_and(|r| std::ptr::eq(
+            &*r as *const NSResponder as *const AnyObject, self as *const Self as *const AnyObject,
+        )));
+    }
+
     /// Click-to-focus: AppKit doesn't hand first-responder status to a plain view on click, so a
     /// click here has to claim the keyboard back from the sidebar — that is what ends a sidebar
     /// search/rename (see `resignFirstResponder` there). Skipped when already focused, because
@@ -989,7 +1025,7 @@ impl TermView {
         }
     }
 
-    /// Write a mouse report to the PTY. Empty input and ended sessions are no-ops.
+    /// Write a terminal report to the PTY. Empty input and ended sessions are no-ops.
     fn write_report(&self, bytes: &[u8]) {
         if bytes.is_empty() || self.ivars().ended.get() {
             return;

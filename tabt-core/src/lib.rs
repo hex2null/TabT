@@ -310,6 +310,7 @@ pub struct Grid {
     // DECSET 2004: bracketed paste. When on, the caller should wrap pasted text in
     // ESC[200~ ... ESC[201~ so the program can tell it apart from typed keystrokes.
     bracketed_paste: bool,
+    focus_reporting: bool,
     // DECSET 1007: alternate scroll. The alt screen has no scrollback of its own, so while it is
     // active the input layer turns wheel/trackpad scrolling into cursor-key presses instead —
     // otherwise the wheel is dead in every full-screen app (less, vim, TUIs). On by default, as in
@@ -398,6 +399,7 @@ impl Grid {
             cursor_visible: true,
             app_cursor_keys: false,
             bracketed_paste: false,
+            focus_reporting: false,
             alt_scroll: true,
             mouse_press: false,
             mouse_drag: false,
@@ -585,6 +587,15 @@ impl Grid {
     /// Whether application cursor keys mode (DECCKM) is active, so the input layer can pick the arrow-key escape prefix.
     pub fn app_cursor_keys(&self) -> bool {
         self.app_cursor_keys
+    }
+
+    /// DECSET 1004 requests focus changes, including tab switches.
+    pub fn focus_report(&self, focused: bool) -> &'static [u8] {
+        match (self.focus_reporting, focused) {
+            (false, _) => b"",
+            (true, true) => b"\x1b[I",
+            (true, false) => b"\x1b[O",
+        }
     }
 
     /// Whether bracketed paste mode (DECSET 2004) is active, so the input layer knows whether to
@@ -1639,6 +1650,7 @@ impl Grid {
                     1000 => self.mouse_press = set, // mouse tracking: press/release
                     1002 => self.mouse_drag = set,  // ... plus drag motion
                     1003 => self.mouse_any = set,   // ... plus button-less motion
+                    1004 => self.focus_reporting = set,
                     1006 => self.mouse_sgr = set,   // SGR mouse encoding
                     // 1005 (UTF-8) and 1015 (urxvt) are rival extended encodings, both superseded
                     // by 1006 and both ambiguous to decode. Left off deliberately: an application
@@ -1778,6 +1790,8 @@ impl Grid {
         self.autowrap = true;
         self.cursor_visible = true;
         self.app_cursor_keys = false;
+        self.focus_reporting = false;
+        self.bracketed_paste = false;
         self.alt_scroll = true;
         self.mouse_press = false;
         self.mouse_drag = false;
@@ -2664,6 +2678,22 @@ mod tests {
         let mut g = Grid::new(10, 2);
         g.feed(b"abc\x1b[?1;1H\x1b[?2Jx");
         assert_eq!(g.to_lines()[0], "abcx");
+    }
+
+    #[test]
+    fn focus_reporting_is_opt_in_and_resets() {
+        let mut g = Grid::new(10, 1);
+        assert!(g.focus_report(true).is_empty());
+        g.feed(b"\x1b[?100");
+        g.feed(b"4;2004h");
+        assert_eq!(g.focus_report(true), b"\x1b[I");
+        assert_eq!(g.focus_report(false), b"\x1b[O");
+        g.feed(b"\x1b[?1004l");
+        assert!(g.focus_report(false).is_empty());
+        assert!(g.bracketed_paste());
+        g.feed(b"\x1b[?1004h\x1bc");
+        assert!(g.focus_report(true).is_empty());
+        assert!(!g.bracketed_paste());
     }
 
     #[test]

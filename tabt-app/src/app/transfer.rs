@@ -74,7 +74,7 @@ impl AppController {
             let Some(t) = m.tabs.iter().find(|t| t.id == id) else {
                 return false;
             };
-            let grid = t.view.transfer_grid();
+            let grid = t.view.grid();
             let session = Session {
                 title: t.title.clone(),
                 pinned: t.pinned,
@@ -122,9 +122,14 @@ impl AppController {
             m.place_tab(id, at);
             let t = m.tabs.last_mut().expect("new_tab appends the session");
             t.state = data.state;
+            t.status = match data.state {
+                SessionState::Ended => super::Status::Ended,
+                SessionState::Running => super::Status::Running,
+                _ => super::Status::Idle,
+            };
             t.progress = data.progress;
             t.title_job = data.title_job;
-            t.osc_title = crate::config::sanitize_label(data.grid.title());
+            t.osc_title = crate::config::sanitize_label(crate::agent::stable_title(data.grid.title()));
             t.view
                 .install_grid(data.grid, t.state == SessionState::Ended);
         }

@@ -36,7 +36,7 @@
 // The `NSToolbarDelegate` methods have to carry objc2's names for the selectors they implement.
 #![allow(non_snake_case)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
@@ -57,7 +57,9 @@ use crate::view::ns_color;
 /// How far the icons are blended from the theme's foreground toward its background. The system's
 /// own tint is a full-strength label color, which on a themed band reads as louder than everything
 /// around it — these are always-available actions, not the content.
-pub const ICON_DIM: f64 = 0.45;
+pub const ICON_DIM: f64 = 0.28;
+/// Measured footprint of a bordered item in the unified toolbar.
+pub const ITEM_W: f64 = 44.0;
 /// Point size of the icons. The system's default for a toolbar item is bigger, and next to the
 /// card's own strip buttons — which draw a 17pt glyph box at `draw_symbol`'s 0.92 fill — it reads
 /// as a different control. This is that same glyph, to the point.
@@ -115,8 +117,8 @@ impl Group {
     /// The heading the customizer shows over this group's row.
     pub fn label(self) -> &'static str {
         match self {
-            Group::Ai => "AI",
-            Group::Common => "Common",
+            Group::Ai => "AI launchers",
+            Group::Common => "Session actions",
         }
     }
 
@@ -132,7 +134,7 @@ pub struct Entry {
     id: &'static str,
     pub label: &'static str,
     pub symbol: &'static str,
-    tip: &'static str,
+    pub tip: &'static str,
     /// Where the button starts: the row it joins when nothing has placed it yet. Not where it stays
     /// — see [`Group`].
     pub group: Group,
@@ -250,22 +252,6 @@ pub fn defaults() -> Vec<&'static str> {
         CUSTOMIZABLE.iter().filter(|e| e.default_on && e.group == g).map(|e| e.key).collect()
     };
     flatten(&of(Group::Ai), &of(Group::Common))
-}
-
-/// The keys in neither row — what the customizer offers to drag back in, **split the same way the
-/// rows are**. A palette tile can only be dropped into its own group's row, so one undivided pile of
-/// them would be offering a Claude tile to the Common row and refusing the drop; each group is shown
-/// what it can actually take.
-pub fn removed() -> (Vec<&'static str>, Vec<&'static str>) {
-    let (ai, common) = rows();
-    let out = |g: Group| -> Vec<&'static str> {
-        CUSTOMIZABLE
-            .iter()
-            .filter(|e| e.group == g && !ai.contains(&e.key) && !common.contains(&e.key))
-            .map(|e| e.key)
-            .collect()
-    };
-    (out(Group::Ai), out(Group::Common))
 }
 
 pub struct DelegateIvars {
@@ -464,8 +450,24 @@ pub fn icon_image(symbol: &str, tone: theme::Rgb, label: Option<&NSString>) -> O
 /// Centered at the image's own size and snapped to whole points, for the reason
 /// `view::draw_symbol` documents: these are hairline glyphs, and an origin off the pixel grid
 /// renders them as a soft smudge.
-pub fn draw_icon(symbol: &str, r: NSRect, tone: theme::Rgb) {
-    let Some(img) = icon_image(symbol, tone, None) else { return };
+pub fn draw_icon(symbol: &'static str, r: NSRect, tone: theme::Rgb) {
+    // Drag motion repaints both the themed preview and the system-colored
+    // catalog. Keep both sets so a frame never needs to reopen the brand PNGs.
+    type CachedIcon = (&'static str, theme::Rgb, Retained<NSImage>);
+    thread_local! {
+        static ICONS: RefCell<Vec<CachedIcon>> = const { RefCell::new(Vec::new()) };
+    }
+    let image = ICONS.with(|icons| {
+        let mut cache = icons.borrow_mut();
+        if let Some((_, _, image)) = cache.iter().find(|(s, c, _)| *s == symbol && *c == tone) {
+            return Some(image.clone());
+        }
+        let image = icon_image(symbol, tone, None)?;
+        if cache.len() >= 2 * CUSTOMIZABLE.len() { cache.clear(); }
+        cache.push((symbol, tone, image.clone()));
+        Some(image)
+    });
+    let Some(img) = image else { return };
     unsafe {
         let sz = img.size();
         img.drawInRect(NSRect::new(
@@ -515,6 +517,7 @@ pub struct Toolbar {
     items: Vec<(Retained<NSToolbarItem>, &'static str)>,
     /// Whether the sidebar pair is currently in the toolbar (i.e. the sidebar is collapsed).
     shown: Cell<bool>,
+    trailing_width: Cell<f64>,
 }
 
 impl Toolbar {
@@ -567,7 +570,7 @@ impl Toolbar {
             window.setToolbarStyle(NSWindowToolbarStyle::Unified);
             window.setToolbar(Some(&toolbar));
         }
-        Toolbar { toolbar, _delegate: delegate, items, shown: Cell::new(true) }
+        Toolbar { toolbar, _delegate: delegate, items, shown: Cell::new(true), trailing_width: Cell::new(0.0) }
     }
 
     /// Re-tint every icon after a theme change. Unlike the `drawRect:` views in the content view,
@@ -589,16 +592,28 @@ impl Toolbar {
         self.rebuild();
     }
 
-    /// Re-lay the toolbar from the current state and settings. Removing and re-inserting is the
-    /// whole mechanism: `NSToolbarItem` has no setter for `isVisible`, and this runs once per
-    /// collapse or settings change, not per frame.
+    pub fn trailing_width(&self) -> f64 {
+        self.trailing_width.get()
+    }
+
+    /// Keep the unchanged ends mounted, including the sidebar controls and
+    /// flexible space. A single toggle should only insert or remove one item.
     pub fn rebuild(&self) {
+        let ids = ToolbarDelegate::identifiers(self.shown.get());
+        let trailing = ids.iter().rev().take_while(|id| **id != FLEX_ID);
+        let width: f64 = trailing.map(|id| if *id == SPACE_ID { 24.0 } else { ITEM_W }).sum();
+        self.trailing_width.set(width + 24.0);
         unsafe {
-            while self.toolbar.items().count() > 0 {
-                self.toolbar.removeItemAtIndex(0);
+            let items = self.toolbar.items();
+            let old: Vec<_> = (0..items.count()).map(|i| items.objectAtIndex(i).itemIdentifier().to_string()).collect();
+            let prefix = old.iter().zip(&ids).take_while(|(a, b)| a.as_str() == **b).count();
+            let suffix = old[prefix..].iter().rev().zip(ids[prefix..].iter().rev())
+                .take_while(|(a, b)| a.as_str() == **b).count();
+            for i in (prefix..old.len() - suffix).rev() {
+                self.toolbar.removeItemAtIndex(i as isize);
             }
-            for (i, id) in ToolbarDelegate::identifiers(self.shown.get()).into_iter().enumerate() {
-                self.toolbar.insertItemWithItemIdentifier_atIndex(&NSString::from_str(id), i as isize);
+            for (offset, id) in ids[prefix..ids.len() - suffix].iter().enumerate() {
+                self.toolbar.insertItemWithItemIdentifier_atIndex(&NSString::from_str(id), (prefix + offset) as isize);
             }
         }
     }
