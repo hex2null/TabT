@@ -297,6 +297,18 @@ impl Model {
         })
     }
 
+    fn append_group(&mut self) -> usize {
+        let gi = self.group_count();
+        let mut n = gi + 1;
+        let mut name = format!("Group {n}");
+        while self.groups().any(|g| g.name == name) {
+            n += 1;
+            name = format!("Group {n}");
+        }
+        self.items.push(Node::Group(Group { name, collapsed: false, tabs: Vec::new() }));
+        gi
+    }
+
     fn group_count(&self) -> usize {
         self.groups().count()
     }
@@ -1471,6 +1483,39 @@ impl AppController {
         }
     }
 
+    pub fn run_launcher(&self, tool: crate::launcher::Tool) {
+        let cmd = match tool.command() {
+            Ok(cmd) => cmd,
+            Err(e) => return crate::launcher::error(&e),
+        };
+        let (active, group, cwd) = {
+            let m = self.model.borrow();
+            let active = m.active;
+            let group = active.and_then(|id| m.group_of(id));
+            let cwd = m.tabs.iter().find(|t| Some(t.id) == active).map(Tab::cwd).unwrap_or_default();
+            (active, group, cwd)
+        };
+        if tool.new_session {
+            let Some(id) = self.spawn_tab(group, tool.name, true, &cwd, 0, false) else {
+                return self.alert_spawn_failed();
+            };
+            if let Some(anchor) = active { self.place_tab_after(group, id, anchor); }
+            self.select(id);
+            self.save();
+            self.sidebar.show_new_session();
+        } else {
+            let Some(id) = active else { return };
+            if self.model.borrow().tabs.iter().any(|t| t.id == id && t.state == SessionState::Ended) {
+                return crate::launcher::error("当前会话已结束，请先重启会话。");
+            }
+            if self.tab_has_foreground_job(id) {
+                return crate::launcher::error("当前会话有程序正在运行，请切换到空闲会话或选择新建会话。");
+            }
+        }
+        self.run_in_active(&cmd);
+        self.focus_terminal();
+    }
+
     /// New tab. When a tab is selected, the new tab inherits its working directory and is inserted
     /// immediately after it, in the same group or at the same top level. With no selection, it lands
     /// at the end of the top level in the home directory; it can be dragged into a group when needed.
@@ -1497,7 +1542,7 @@ impl AppController {
                 }
                 self.select(id); // expands the tab's group if it was collapsed
                 self.save();
-                self.refresh_sidebar();
+                self.sidebar.show_new_session();
             }
             None => self.alert_spawn_failed(),
         }
@@ -1523,7 +1568,7 @@ impl AppController {
             Some(id) => {
                 self.select(id); // expands `gi` if it was collapsed, so the new row is visible
                 self.save();
-                self.refresh_sidebar();
+                self.sidebar.show_new_session();
             }
             None => self.alert_spawn_failed(),
         }
@@ -1570,15 +1615,11 @@ impl AppController {
     }
 
     pub fn add_group_default(&self) {
-        let n = self.model.borrow().group_count() + 1;
-        self.model
-            .borrow_mut()
-            .items
-            .push(Node::Group(Group { name: format!("Group {}", n), collapsed: false, tabs: Vec::new() }));
+        if self.collapsed.get() { self.toggle_sidebar(); }
+        let gi = self.model.borrow_mut().append_group();
         self.save();
         self.refresh_sidebar();
-        // The new group is appended at the end of the list; scroll the sidebar to the bottom to make it visible.
-        self.sidebar.scroll_to_bottom();
+        self.sidebar.edit_new_group(gi);
     }
 
     /// Drag to move a session: into a group, or to a position among the top-level items. Covers
@@ -2818,6 +2859,16 @@ mod tests {
             })
             .collect();
         Model { items, tabs: Vec::new(), active: None, next_id: 99 }
+    }
+
+    #[test]
+    fn new_group_skips_an_existing_default_name() {
+        let mut m = model(&["G:", "1"]);
+        m.group_mut(0).unwrap().name = "Group 2".into();
+        let gi = m.append_group();
+        assert_eq!(gi, 1);
+        assert_eq!(m.group(gi).unwrap().name, "Group 3");
+        assert_eq!(shape(&m), ["G:", "1", "G:"]);
     }
 
     /// The same sketch back out, so a move reads as one string.

@@ -27,6 +27,7 @@ mod theme;
 mod theme_grid;
 mod toggle;
 mod toolbar;
+mod launcher;
 mod toolbar_editor;
 mod view;
 

@@ -11,7 +11,7 @@ use objc2_app_kit::{
     NSBezierPath, NSButton, NSColor, NSColorSpace, NSEvent, NSFont, NSFontWeightMedium, NSFontWeightRegular,
     NSGraphicsContext, NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
-use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSString};
+use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
 use crate::app::AppController;
 use crate::header::HEADER_H;
@@ -113,7 +113,7 @@ impl History {
 }
 
 /// Insertion indices already exclude the dragged tool.
-fn edit_row(row: &mut Vec<&'static str>, group: usize, key: &'static str, target: DropAt) -> bool {
+fn edit_row(row: &mut Vec<String>, group: usize, key: &str, target: DropAt) -> bool {
     let old = row.iter().position(|k| *k == key);
     match target {
         DropAt::Insert(g, at) if g == group => {
@@ -124,7 +124,7 @@ fn edit_row(row: &mut Vec<&'static str>, group: usize, key: &'static str, target
             if let Some(i) = old {
                 row.remove(i);
             }
-            row.insert(at, key);
+            row.insert(at, key.into());
         }
         DropAt::Remove => {
             let Some(i) = old else { return false };
@@ -140,8 +140,8 @@ pub struct EditorIvars {
     /// The arrangement being edited, one list per group, in [`toolbar::Group::ALL`] order. Seeded
     /// from [`toolbar::rows`] and pushed back to the controller on mouse-up, so a drag in flight
     /// never touches the real toolbar.
-    rows: RefCell<Vec<Vec<&'static str>>>,
-    palette: Vec<Vec<&'static str>>,
+    rows: RefCell<Vec<Vec<String>>>,
+    palette: RefCell<Vec<Vec<String>>>,
     history: RefCell<History>,
     buttons: RefCell<Option<[Retained<NSButton>; 2]>>,
     hover: Cell<Press>,
@@ -217,6 +217,13 @@ declare_class!(
             self.set_hover(Press::None);
         }
 
+        #[method(rightMouseDown:)]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            if let Some((0, key)) = self.tool(self.hit(self.local_point(event))) {
+                self.edit_launcher(&key);
+            }
+        }
+
         #[method(mouseDown:)]
         fn mouse_down(&self, event: &NSEvent) {
             let p = self.local_point(event);
@@ -258,16 +265,7 @@ impl ToolbarEditor {
         let this = this.set_ivars(EditorIvars {
             controller: Cell::new(std::ptr::null()),
             rows: RefCell::new(vec![Vec::new(); toolbar::Group::ALL.len()]),
-            palette: toolbar::Group::ALL
-                .iter()
-                .map(|group| {
-                    toolbar::CUSTOMIZABLE
-                        .iter()
-                        .filter(|e| e.group == *group)
-                        .map(|e| e.key)
-                        .collect()
-                })
-                .collect(),
+            palette: RefCell::new(Vec::new()),
             history: RefCell::new(History::default()),
             buttons: RefCell::new(None),
             hover: Cell::new(Press::None),
@@ -299,6 +297,14 @@ impl ToolbarEditor {
     /// Re-read the arrangement from the settings — what the dialog calls when it re-seeds, and what
     /// "Restore Defaults" ends on.
     pub fn reload(&self) {
+        let mut palette: Vec<Vec<String>> = toolbar::Group::ALL.iter().map(|group| {
+            toolbar::CUSTOMIZABLE.iter().filter(|e| e.group == *group).map(|e| e.key.to_owned()).collect()
+        }).collect();
+        palette[0].extend(crate::launcher::all().into_iter().map(|t| t.key));
+        *self.ivars().palette.borrow_mut() = palette;
+        let w = self.frame().size.width;
+        let h = self.height(w);
+        unsafe { self.setFrameSize(NSSize::new(w, h)) };
         let (ai, common) = toolbar::rows();
         *self.ivars().rows.borrow_mut() = vec![ai, common];
         self.cancel_drag();
@@ -340,8 +346,20 @@ impl ToolbarEditor {
         }
     }
 
+    pub fn edit_launcher(&self, key: &str) {
+        let Some(ctrl) = self.controller() else { return };
+        let Some((id, added)) = crate::launcher::edit(key) else { return };
+        let (mut ai, common) = toolbar::rows();
+        if added { ai.push(id.clone()); }
+        let mut hidden = crate::settings::toolbar_hidden();
+        if added || crate::launcher::get(&id).is_none() { hidden.retain(|k| k != &id); }
+        ctrl.set_toolbar_layout(toolbar::flatten(&ai, &common), hidden);
+        *self.ivars().history.borrow_mut() = History::default();
+        self.reload();
+    }
+
     pub fn restore_defaults(&self) {
-        let order = toolbar::defaults().into_iter().map(String::from).collect();
+        let order = toolbar::defaults();
         self.apply(
             Layout {
                 order,
@@ -355,8 +373,8 @@ impl ToolbarEditor {
     pub fn height(&self, width: f64) -> f64 {
         let cols = self.cols(width);
         let mut h = self.palette_top() + HEADING_H;
-        for (i, g) in toolbar::Group::ALL.iter().enumerate() {
-            let n = toolbar::CUSTOMIZABLE.iter().filter(|e| e.group == *g).count();
+        for (i, group) in self.ivars().palette.borrow().iter().enumerate() {
+            let n = group.len();
             h += SUBHEAD_H + n.div_ceil(cols).max(1) as f64 * (TILE_H + TILE_GAP);
             if i + 1 < toolbar::Group::ALL.len() {
                 h += SECTION_GAP;
@@ -410,7 +428,7 @@ impl ToolbarEditor {
     fn section_top(&self, g: usize) -> f64 {
         let mut y = self.palette_top() + HEADING_H;
         for prev in 0..g {
-            let n = self.ivars().palette[prev].len();
+            let n = self.ivars().palette.borrow()[prev].len();
             y += SUBHEAD_H + self.palette_rows(n) as f64 * (TILE_H + TILE_GAP) + SECTION_GAP;
         }
         y
@@ -428,7 +446,7 @@ impl ToolbarEditor {
     }
 
     /// Where each of `keys` sits inside `row`: one left-aligned run of abutting items.
-    fn item_rects(&self, keys: &[&'static str], row: NSRect) -> Vec<NSRect> {
+    fn item_rects(&self, keys: &[String], row: NSRect) -> Vec<NSRect> {
         let mut x = row.origin.x + ROW_PAD;
         keys.iter()
             .map(|_| {
@@ -447,15 +465,15 @@ impl ToolbarEditor {
         }
     }
 
-    fn tool(&self, press: Press) -> Option<(usize, &'static str)> {
+    fn tool(&self, press: Press) -> Option<(usize, String)> {
         match press {
-            Press::Row(g, i) => Some((g, *self.ivars().rows.borrow()[g].get(i)?)),
-            Press::Palette(g, i) => Some((g, *self.ivars().palette[g].get(i)?)),
+            Press::Row(g, i) => Some((g, self.ivars().rows.borrow()[g].get(i)?.clone())),
+            Press::Palette(g, i) => Some((g, self.ivars().palette.borrow()[g].get(i)?.clone())),
             Press::None => None,
         }
     }
 
-    fn preview_keys(&self, g: usize) -> Vec<&'static str> {
+    fn preview_keys(&self, g: usize) -> Vec<String> {
         let mut keys = self.ivars().rows.borrow()[g].clone();
         if self.ivars().dragging.get() {
             if let Some((_, key)) = self.tool(self.ivars().press.get()) {
@@ -480,7 +498,7 @@ impl ToolbarEditor {
             return Press::None;
         }
         for g in 0..toolbar::Group::ALL.len() {
-            for i in 0..self.ivars().palette[g].len() {
+            for i in 0..self.ivars().palette.borrow()[g].len() {
                 if contains(self.tile_rect(g, i), p) {
                     return Press::Palette(g, i);
                 }
@@ -539,17 +557,14 @@ impl ToolbarEditor {
         };
         self.cancel_drag();
         let mut rows = self.ivars().rows.borrow().clone();
-        if edit_row(&mut rows[g], g, key, target) {
-            let order = toolbar::flatten(&rows[0], &rows[1])
-                .into_iter()
-                .map(String::from)
-                .collect();
+        if edit_row(&mut rows[g], g, &key, target) {
+            let order = toolbar::flatten(&rows[0], &rows[1]);
             // Preserve hidden keys this build doesn't know and leave untouched
             // optional tools eligible for future changes to their defaults.
             let mut hidden = crate::settings::toolbar_hidden();
-            hidden.retain(|k| k != key && k != toolbar::SPACE_KEY);
+            hidden.retain(|k| k != &key && k != toolbar::SPACE_KEY);
             if target == DropAt::Remove {
-                hidden.push(key.into());
+                hidden.push(key);
             }
             self.apply(Layout { order, hidden }, true);
         }
@@ -575,30 +590,31 @@ impl ToolbarEditor {
         let primary = unsafe { NSColor::labelColor() };
         let accent = unsafe { NSColor::controlAccentColor() };
         let hover = self.ivars().hover.get();
-        let palette = &self.ivars().palette;
+        let palette = self.ivars().palette.borrow();
         let rows = self.ivars().rows.borrow();
         let target = self.ivars().drop_at.get();
         let tool = self.tool(if dragging { self.ivars().press.get() } else { hover });
-        let hint = tool.and_then(|(g, key)| {
-            let entry = toolbar::entry(key)?;
+        let hint = tool.as_ref().and_then(|(g, key)| {
+            let tip = toolbar::entry(key).map(|e| e.tip.to_owned()).or_else(|| crate::launcher::get(key).map(|t| t.name))?;
             let action = if dragging {
                 match target {
-                    DropAt::Insert(..) => "Release to place",
-                    DropAt::Remove => "Release to remove",
-                    DropAt::Cancel => "Release to cancel",
+                    DropAt::Insert(..) => "松开放置",
+                    DropAt::Remove => "松开移除",
+                    DropAt::Cancel => "松开取消",
                 }
             } else if matches!(hover, Press::Row(..)) {
-                "Drag to reorder or drag out to remove"
-            } else if rows[g].contains(&key) {
-                "Click to remove"
+                "拖动排序，拖出移除"
+            } else if rows[*g].contains(key) {
+                "点击隐藏"
             } else {
-                "Click to add"
+                "点击添加"
             };
-            Some(format!("{}   ·   {action}", entry.tip))
+            let edit = if *g == 0 && !dragging { "   ·   右键编辑或复制" } else { "" };
+            Some(format!("{tip}   ·   {action}{edit}"))
         });
         draw_text(
             hint.as_deref()
-                .unwrap_or("Click a tool to add or remove it. Drag icons to reorder within a group."),
+                .unwrap_or("点击显示或隐藏，拖动调整顺序。右键点击启动工具可编辑或复制。"),
             NSPoint::new(PAD_X, 6.0),
             &caption,
             &secondary,
@@ -606,14 +622,14 @@ impl ToolbarEditor {
 
         // ---- One row per group, each drawn as the window would draw it ----
         for (g, group) in toolbar::Group::ALL.iter().enumerate() {
-            let title = format!("{}   ·   {} of {}", group.label(), rows[g].len(), palette[g].len());
+            let title = format!("{}   ·   {} / {}", group.label(), rows[g].len(), palette[g].len());
             draw_text(&title, NSPoint::new(PAD_X, self.heading_y(g)), &heading, &primary);
 
             let row = self.row_rect(g);
             // `ns_color`, not `ns_color_bg`: the opacity setting belongs to a window over a desktop,
             // and inside this panel it would show the panel's own background through the preview.
             round_fill(row, ROW_RADIUS, &ns_color(t.bg));
-            if dragging && tool.is_some_and(|(mine, _)| mine == g) {
+            if dragging && tool.as_ref().is_some_and(|(mine, _)| *mine == g) {
                 round_stroke(inset(row, 1.0), ROW_RADIUS, 2.0, &accent);
             } else {
                 round_stroke(inset(row, 0.5), ROW_RADIUS, 1.0, &ns_color(t.card_border()));
@@ -718,7 +734,7 @@ impl ToolbarEditor {
                 .map(|c| (c.redComponent(), c.greenComponent(), c.blueComponent()))
                 .unwrap_or(tone)
         };
-        draw_text("All tools", NSPoint::new(PAD_X, self.palette_top()), &heading, &primary);
+        draw_text("全部工具", NSPoint::new(PAD_X, self.palette_top()), &heading, &primary);
         for (g, group) in toolbar::Group::ALL.iter().enumerate() {
             draw_text(
                 group.label(),
@@ -763,9 +779,16 @@ impl ToolbarEditor {
                     ICON_BOX,
                 );
                 self.draw_entry(k, icon, panel_tone);
-                if let Some(e) = toolbar::entry(k) {
+                if let Some(label) = toolbar::entry(k).map(|e| e.label.to_owned()).or_else(|| crate::launcher::get(k).map(|t| t.name)) {
+                    let attrs = make_attrs(&tile_font, None);
+                    let mut caption = label.clone();
+                    while unsafe { NSString::from_str(&caption).sizeWithAttributes(Some(&attrs)).width } > TILE_W - 6.0 {
+                        if caption.ends_with('…') { caption.pop(); }
+                        if caption.pop().is_none() { break; }
+                        caption.push('…');
+                    }
                     draw_centered(
-                        e.label,
+                        &caption,
                         rect(r.origin.x, r.origin.y + 30.0, TILE_W, 14.0),
                         &tile_font,
                         &primary,
@@ -779,20 +802,20 @@ impl ToolbarEditor {
             let r = rect(p.x - ITEM_W / 2.0, p.y - PLATE_H / 2.0, ITEM_W, PLATE_H);
             round_fill(r, PLATE_H / 2.0, &ns_color(t.bg));
             round_stroke(inset(r, 0.5), PLATE_H / 2.0, 1.0, &accent);
-            self.draw_entry(key, r, tone);
+            self.draw_entry(&key, r, tone);
         }
     }
 
     /// One button's icon, centered in `r`.
     fn draw_entry(&self, key: &str, r: NSRect, tone: theme::Rgb) {
-        let Some(e) = toolbar::entry(key) else { return };
+        let Some(symbol) = toolbar::entry(key).map(|e| e.symbol.to_owned()).or_else(|| crate::launcher::get(key).map(|t| t.icon)) else { return };
         let box_r = rect(
             r.origin.x + (r.size.width - ICON_BOX) / 2.0,
             r.origin.y + (r.size.height - ICON_BOX) / 2.0,
             ICON_BOX,
             ICON_BOX,
         );
-        toolbar::draw_icon(e.symbol, box_r, tone);
+        toolbar::draw_icon(&symbol, box_r, tone);
     }
 }
 
@@ -853,7 +876,7 @@ mod tests {
 
     #[test]
     fn toolbar_moves_use_indices_after_removing_the_source() {
-        let mut row = vec!["claude", "codex"];
+        let mut row = vec!["claude".into(), "codex".into()];
         assert!(edit_row(&mut row, 0, "gemini", DropAt::Insert(0, usize::MAX)));
         assert!(edit_row(&mut row, 0, "claude", DropAt::Insert(0, 2)));
         assert_eq!(row, ["codex", "gemini", "claude"]);
@@ -864,7 +887,7 @@ mod tests {
 
     #[test]
     fn invalid_drops_preserve_the_toolbar() {
-        let mut row = vec!["copy"];
+        let mut row = vec!["copy".into()];
         for target in [DropAt::Insert(0, 0), DropAt::Cancel] {
             assert!(!edit_row(&mut row, 1, "copy", target));
         }

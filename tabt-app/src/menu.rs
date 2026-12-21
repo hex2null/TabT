@@ -116,6 +116,14 @@ declare_class!(
             };
             // The sidebar pair (they act on the window), and the font pair (a setting, applied to
             // every tab there is — including none).
+            if action == Some(sel!(runLauncher:)) {
+                if let Some(sender) = item {
+                    let id: Retained<NSString> = unsafe { msg_send_id![sender, itemIdentifier] };
+                    return crate::launcher::get(&id.to_string()).is_some_and(|tool| {
+                        tool.new_session || self.ask(|c| c.has_active_session()).unwrap_or(false)
+                    }).into();
+                }
+            }
             let always = [sel!(toggleSidebar:), sel!(findSession:), sel!(increaseFontSize:), sel!(decreaseFontSize:)];
             match action {
                 Some(a) if !always.contains(&a) => self.ask(|c| c.has_active_session()).unwrap_or(false),
@@ -157,6 +165,14 @@ declare_class!(
         fn run_claude(&self, _s: Option<&AnyObject>) {
             self.with(|c| c.run_in_active("claude"));
         }
+        #[method(runLauncher:)]
+        fn run_launcher(&self, sender: &objc2_app_kit::NSToolbarItem) {
+            let id = unsafe { sender.itemIdentifier() }.to_string();
+            if let Some(tool) = crate::launcher::get(&id) {
+                self.with(|c| c.run_launcher(tool));
+            }
+        }
+
         #[method(runCodex:)]
         fn run_codex(&self, _s: Option<&AnyObject>) {
             self.with(|c| c.run_in_active("codex"));

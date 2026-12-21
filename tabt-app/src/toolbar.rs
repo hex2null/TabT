@@ -117,8 +117,8 @@ impl Group {
     /// The heading the customizer shows over this group's row.
     pub fn label(self) -> &'static str {
         match self {
-            Group::Ai => "AI launchers",
-            Group::Common => "Session actions",
+            Group::Ai => "启动工具",
+            Group::Common => "会话操作",
         }
     }
 
@@ -208,26 +208,21 @@ pub fn entry(key: &str) -> Option<&'static Entry> {
 /// its table row. That is the only place `default_on` applies: a button the user dragged in comes
 /// back from the stored order regardless of it, so the newer buttons wait in the customizer's
 /// palette and moving one into a row is permanent the moment it lands.
-pub fn rows() -> (Vec<&'static str>, Vec<&'static str>) {
-    let stored = settings::toolbar_order();
-    let mut out: [Vec<&'static str>; 2] = [Vec::new(), Vec::new()];
-    let mut mentioned: Vec<&'static str> = Vec::new();
-    for k in stored.iter() {
-        let Some(e) = entry(k) else { continue };
-        mentioned.push(e.key);
-        if !settings::toolbar_shows(e.key) {
-            continue;
-        }
-        // Deduplicated rather than trusted: `layout.conf` is hand-editable, and a repeated key
-        // would insert the *same* `NSToolbarItem` at two indices, which AppKit does not support.
-        if out[0].contains(&e.key) || out[1].contains(&e.key) {
-            continue;
-        }
-        out[usize::from(e.group == Group::Common)].push(e.key);
+pub fn rows() -> (Vec<String>, Vec<String>) {
+    let mut out = [Vec::new(), Vec::new()];
+    for key in settings::toolbar_order() {
+        let group = match entry(&key) {
+            Some(e) => e.group,
+            None if crate::launcher::get(&key).is_some() => Group::Ai,
+            _ => continue,
+        };
+        let row = &mut out[usize::from(group == Group::Common)];
+        if settings::toolbar_shows(&key) && !row.contains(&key) { row.push(key); }
     }
     for e in CUSTOMIZABLE.iter() {
-        if e.default_on && settings::toolbar_shows(e.key) && !mentioned.contains(&e.key) {
-            out[usize::from(e.group == Group::Common)].push(e.key);
+        let row = &mut out[usize::from(e.group == Group::Common)];
+        if e.default_on && settings::toolbar_shows(e.key) && !row.iter().any(|k| k == e.key) {
+            row.push(e.key.to_owned());
         }
     }
     let [ai, common] = out;
@@ -237,9 +232,9 @@ pub fn rows() -> (Vec<&'static str>, Vec<&'static str>) {
 /// The rows as one stored list: `ai`, the divider, `common`. What the customizer writes back and
 /// what [`ToolbarDelegate::identifiers`] reads — the divider is kept even when a row is empty, so an
 /// emptied row still says which side of the break the rest is on.
-pub fn flatten(ai: &[&'static str], common: &[&'static str]) -> Vec<&'static str> {
+pub fn flatten(ai: &[String], common: &[String]) -> Vec<String> {
     let mut keys = ai.to_vec();
-    keys.push(SPACE_KEY);
+    keys.push(SPACE_KEY.into());
     keys.extend_from_slice(common);
     keys
 }
@@ -247,9 +242,9 @@ pub fn flatten(ai: &[&'static str], common: &[&'static str]) -> Vec<&'static str
 /// The bar a config that says nothing gets: the `default_on` keys in the table's order, split into
 /// their table rows. Also what the customizer's Restore Defaults goes back to — "every entry" would
 /// drag in the buttons the table deliberately keeps in the palette.
-pub fn defaults() -> Vec<&'static str> {
-    let of = |g: Group| -> Vec<&'static str> {
-        CUSTOMIZABLE.iter().filter(|e| e.default_on && e.group == g).map(|e| e.key).collect()
+pub fn defaults() -> Vec<String> {
+    let of = |g: Group| -> Vec<String> {
+        CUSTOMIZABLE.iter().filter(|e| e.default_on && e.group == g).map(|e| e.key.to_owned()).collect()
     };
     flatten(&of(Group::Ai), &of(Group::Common))
 }
@@ -287,7 +282,14 @@ declare_class!(
             // same items at the menu target after the fact. Anything not ours — the flexible space —
             // is AppKit's to build.
             let id = item_identifier.to_string();
-            self.ivars().items.iter().find(|(k, _)| *k == id).map(|(_, it)| it.clone())
+            if let Some(tool) = crate::launcher::get(&id) {
+                let it = item(MainThreadMarker::new().expect("toolbar on main thread"), &id, &tool.icon, &tool.name, &tool.name, Some(sel!(runLauncher:)));
+                let target = self.ivars().items.iter().find(|(key, _)| key == CODEX_ID).and_then(|(_, it)| it.target());
+                it.setTarget(target.as_deref());
+                Some(it)
+            } else {
+                self.ivars().items.iter().find(|(k, _)| *k == id).map(|(_, it)| it.clone())
+            }
         }
 
         #[method_id(toolbarDefaultItemIdentifiers:)]
@@ -316,26 +318,26 @@ impl ToolbarDelegate {
     /// Search first, then collapse — the same order and the same two icons the card's own strip
     /// carries when the sidebar is showing (`toggle.rs`), so the pair does not appear to swap places
     /// as the sidebar goes away and comes back.
-    fn identifiers(with_sidebar_pair: bool) -> Vec<&'static str> {
+    fn identifiers(with_sidebar_pair: bool) -> Vec<String> {
         let mut ids = Vec::new();
         if with_sidebar_pair {
-            ids.extend_from_slice(&[SEARCH_ID, TOGGLE_ID]);
+            ids.extend([SEARCH_ID.to_owned(), TOGGLE_ID.to_owned()]);
         }
-        ids.push(FLEX_ID);
+        ids.push(FLEX_ID.into());
         // The user's two rows (Settings → Toolbar), one capsule each. The divider between them is
         // dropped when either row is empty: leading, it is a gap against the flexible space that
         // eats the row anyway; trailing, a gap with nothing on one side of it.
         let (ai, common) = rows();
-        ids.extend(ai.iter().filter_map(|k| entry(k)).map(|e| e.id));
+        ids.extend(ai.iter().map(|k| entry(k).map_or_else(|| k.clone(), |e| e.id.to_owned())));
         if !ai.is_empty() && !common.is_empty() {
-            ids.push(SPACE_ID);
+            ids.push(SPACE_ID.into());
         }
-        ids.extend(common.iter().filter_map(|k| entry(k)).map(|e| e.id));
+        ids.extend(common.iter().filter_map(|k| entry(k)).map(|e| e.id.to_owned()));
         ids
     }
 
     fn identifier_array(with_sidebar_pair: bool) -> Retained<NSArray<NSToolbarItemIdentifier>> {
-        NSArray::from_vec(Self::identifiers(with_sidebar_pair).into_iter().map(NSString::from_str).collect())
+        NSArray::from_vec(Self::identifiers(with_sidebar_pair).iter().map(|s| NSString::from_str(s)).collect())
     }
 }
 
@@ -450,10 +452,10 @@ pub fn icon_image(symbol: &str, tone: theme::Rgb, label: Option<&NSString>) -> O
 /// Centered at the image's own size and snapped to whole points, for the reason
 /// `view::draw_symbol` documents: these are hairline glyphs, and an origin off the pixel grid
 /// renders them as a soft smudge.
-pub fn draw_icon(symbol: &'static str, r: NSRect, tone: theme::Rgb) {
+pub fn draw_icon(symbol: &str, r: NSRect, tone: theme::Rgb) {
     // Drag motion repaints both the themed preview and the system-colored
     // catalog. Keep both sets so a frame never needs to reopen the brand PNGs.
-    type CachedIcon = (&'static str, theme::Rgb, Retained<NSImage>);
+    type CachedIcon = (String, theme::Rgb, Retained<NSImage>);
     thread_local! {
         static ICONS: RefCell<Vec<CachedIcon>> = const { RefCell::new(Vec::new()) };
     }
@@ -464,7 +466,7 @@ pub fn draw_icon(symbol: &'static str, r: NSRect, tone: theme::Rgb) {
         }
         let image = icon_image(symbol, tone, None)?;
         if cache.len() >= 2 * CUSTOMIZABLE.len() { cache.clear(); }
-        cache.push((symbol, tone, image.clone()));
+        cache.push((symbol.to_owned(), tone, image.clone()));
         Some(image)
     });
     let Some(img) = image else { return };
@@ -575,7 +577,23 @@ impl Toolbar {
 
     /// Re-tint every icon after a theme change. Unlike the `drawRect:` views in the content view,
     /// a toolbar item holds a concrete image and cannot re-read the theme on its own.
+    fn refresh_launchers(&self) {
+        unsafe {
+            let items = self.toolbar.items();
+            for i in 0..items.count() {
+                let it = items.objectAtIndex(i);
+                let Some(tool) = crate::launcher::get(&it.itemIdentifier().to_string()) else { continue };
+                let label = NSString::from_str(&tool.name);
+                it.setLabel(&label);
+                it.setPaletteLabel(&label);
+                it.setToolTip(Some(&label));
+                set_symbol(&it, &tool.icon, &label);
+            }
+        }
+    }
+
     pub fn apply_theme(&self) {
+        self.refresh_launchers();
         for (it, symbol) in &self.items {
             let label = unsafe { it.label() };
             set_symbol(it, symbol, &label);
@@ -599,6 +617,7 @@ impl Toolbar {
     /// Keep the unchanged ends mounted, including the sidebar controls and
     /// flexible space. A single toggle should only insert or remove one item.
     pub fn rebuild(&self) {
+        self.refresh_launchers();
         let ids = ToolbarDelegate::identifiers(self.shown.get());
         let trailing = ids.iter().rev().take_while(|id| **id != FLEX_ID);
         let width: f64 = trailing.map(|id| if *id == SPACE_ID { 24.0 } else { ITEM_W }).sum();
@@ -629,6 +648,13 @@ impl Toolbar {
     /// has the keyboard, exactly as the Edit menu's items do, and a fixed target would send them to
     /// an object that does not implement them.
     pub fn set_target(&self, target: &AnyObject) {
+        unsafe {
+            let items = self.toolbar.items();
+            for i in 0..items.count() {
+                let it = items.objectAtIndex(i);
+                if it.action() == Some(sel!(runLauncher:)) { it.setTarget(Some(target)); }
+            }
+        }
         for (it, _) in &self.items {
             let action = unsafe { it.action() };
             if action == Some(sel!(copy:)) || action == Some(sel!(paste:)) {

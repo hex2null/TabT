@@ -18,7 +18,10 @@ self-drawn sidebar, and a dependency-free VT/ANSI core. macOS 12 or later.
 - **Tabs & groups** — one PTY per tab (⌘T), organized into named collapsible groups. Sessions and
   groups share one list: drag a session anywhere, into a group or out of it, and drag a group to
   move it — sessions and all — even in between two loose sessions. ⌘F filters the list;
-  double-click a name to rename it.
+  use ↑ and ↓ to preview matches and Return to open one. Click × to clear the filter.
+  The sidebar shows sessions in batches of 15 and expands to include the selected session.
+  Hover over a group and click + to open a session inside it. New groups start with their
+  names selected. Double-click a name to rename it.
 - **Live session state** — each row's icon shows running / at a prompt / exited, and marks a
   background tab that printed something unseen or rang the bell. Click an icon to color the row.
 - **Themes** — 12 built-in, six dark and six light; the whole UI derives from the active one. Plain
@@ -30,6 +33,18 @@ self-drawn sidebar, and a dependency-free VT/ANSI core. macOS 12 or later.
   Click a tool to toggle it. Checked tools appear in the toolbar. Drag icons within their group
   to reorder them or drag an icon off the preview to remove it. Changes are saved immediately.
   Undo (⌘Z) and Redo (⇧⌘Z) also cover Restore Defaults.
+- **Custom launchers** — in **Settings → Toolbar**, click **＋ 新建工具** or right-click a
+  launcher such as Codex to create a variant. Pick an icon, choose an executable, and set
+  arguments, environment variables, an optional absolute working directory, and whether to
+  open a new session (the default). Right-click a custom launcher to edit, duplicate, or
+  delete it. Restore Defaults hides custom launchers and keeps their definitions.
+  - Enter arguments like `--profile review` and variables like `MODE=dev PROJECT="My App"`.
+    Quotes group words. Shell substitutions and pipes are treated as literal arguments.
+  - Launchers send commands to a shell. Use an empty prompt for current-session launches.
+    TabT blocks them when a foreground job is detected. The directory and environment
+    overrides apply only to the launched command.
+  - Definitions are stored in plain text in `~/.tabt/tools.json`. Commands can also appear
+    in terminal output and shell history. Keep passwords and tokens out of these fields.
 - **Mouse support in TUIs** — clicks, drags and the wheel reported to vim/tmux/htop/lazygit in both
   the legacy and SGR encodings; hold ⇧ to select text instead.
 - **VT/ANSI core** — SGR colors and attributes, cursor/scroll/erase, alternate screen, DEC private

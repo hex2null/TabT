@@ -187,6 +187,13 @@ declare_class!(
             }
         }
 
+        #[method(addLauncher:)]
+        fn add_launcher(&self, _sender: &NSButton) {
+            if let Some(e) = self.ivars().toolbar_editor.borrow().as_ref() {
+                e.edit_launcher("");
+            }
+        }
+
         #[method(restoreToolbar:)]
         fn restore_toolbar(&self, _sender: &NSButton) {
             if let Some(e) = self.ivars().toolbar_editor.borrow().as_ref() {
@@ -599,18 +606,26 @@ impl SettingsDialog {
         if let Some(c) = self.controller() {
             editor.set_controller(c as *const AppController);
         }
-        // The controller answers the band's height, so the editor can only size itself once it has
-        // one — and a non-flipped pane places a subview by its bottom edge, so the frame is set
-        // from the measured height rather than left at the pane's.
-        let h = editor.height(pane_w).min(PANE_H - RESET_H);
+        let frame = NSRect::new(NSPoint::new(0.0, RESET_H), NSSize::new(pane_w, PANE_H - RESET_H));
+        let scroll: Retained<NSScrollView> = unsafe { msg_send_id![mtm.alloc::<NSScrollView>(), initWithFrame: frame] };
         unsafe {
-            editor.setFrame(NSRect::new(NSPoint::new(0.0, PANE_H - h), NSSize::new(pane_w, h)));
-            pane.addSubview(&editor);
+            scroll.setDrawsBackground(false);
+            scroll.setHasVerticalScroller(true);
+            let w = scroll.contentSize().width;
+            editor.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, editor.height(w))));
+            editor.setAutoresizingMask(NSAutoresizingMaskOptions::NSViewWidthSizable);
+            scroll.setDocumentView(Some(&editor));
+            pane.addSubview(&scroll);
+            let add = NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("＋ 新建工具"), Some(self), Some(sel!(addLauncher:)), mtm,
+            );
+            add.setFrame(NSRect::new(NSPoint::new(crate::toolbar_editor::PAD_X - 6.0, 8.0), NSSize::new(114.0, 24.0)));
+            pane.addSubview(&add);
         }
 
         let reset = unsafe {
             NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("Restore Defaults"),
+                &NSString::from_str("恢复默认布局"),
                 Some(self),
                 Some(sel!(restoreToolbar:)),
                 mtm,
@@ -619,7 +634,7 @@ impl SettingsDialog {
         unsafe {
             // Aligned with the editor's own left margin, not with the control rows: this pane has
             // none, and the button belongs under the band's leading edge.
-            reset.setFrame(NSRect::new(NSPoint::new(crate::toolbar_editor::PAD_X - 6.0, 8.0), NSSize::new(150.0, 24.0)));
+            reset.setFrame(NSRect::new(NSPoint::new(crate::toolbar_editor::PAD_X + 110.0, 8.0), NSSize::new(126.0, 24.0)));
             pane.addSubview(&reset);
         }
         let history_button = |title: &str, action, right: f64| unsafe {
@@ -631,8 +646,8 @@ impl SettingsDialog {
             button
         };
         let right = pane_w - crate::toolbar_editor::PAD_X + 6.0;
-        let undo = history_button("Undo", sel!(undoToolbar:), right - 82.0);
-        let redo = history_button("Redo", sel!(redoToolbar:), right);
+        let undo = history_button("撤销", sel!(undoToolbar:), right - 82.0);
+        let redo = history_button("重做", sel!(redoToolbar:), right);
         unsafe {
             use objc2_app_kit::NSEventModifierFlags as Flags;
             undo.setKeyEquivalent(&NSString::from_str("z"));

@@ -36,6 +36,7 @@ use crate::view::{self, draw_symbol, draw_truncated, make_attrs, ns_color, rect,
 pub const SIDEBAR_W: f64 = 240.0;
 pub const MIN_SIDEBAR_W: f64 = 200.0;
 pub const MAX_SIDEBAR_W: f64 = 480.0;
+const PAGE_SIZE: usize = 15;
 const ROW_H: f64 = 32.0; // session/settings row (per design spec)
 const SECTION_H: f64 = 24.0; // the "Sessions" label above the list
 const SEARCH_H: f64 = 28.0;
@@ -221,6 +222,8 @@ fn destination(snap: &Snapshot, query: &str, action: Navigation) -> Option<u64> 
 enum Press {
     None,
     Search,
+    ClearSearch,
+    GroupAdd(usize),
     NewTab,
     NewGroup,
     Group(usize),
@@ -228,8 +231,15 @@ enum Press {
     GroupMenu(usize), // "⋯" at the right of a group row; click to pop up the group menu
     TabMenu(u64),     // "⋯" at the right of a tab row; click to pop up the tab menu
     TabDot(u64),      // the session icon at the left of a tab row; click to pick its color
+    LoadMore,
     TabsLabel,        // the "Sessions" label above the whole list (non-interactive)
     StyleMenu,        // bottom style row; click to pop up the color scheme menu
+}
+
+impl Press {
+    fn scrolls(self) -> bool {
+        matches!(self, Self::Group(_) | Self::Tab(..) | Self::TabsLabel | Self::LoadMore)
+    }
 }
 
 const ACTION_ROWS: [(Press, &str); 2] = [
@@ -284,6 +294,7 @@ pub struct SidebarIvars {
     cur_x: Cell<f64>, // x of the most recent press (used to pop up menus at the mouse)
     cur_y: Cell<f64>,
     dragging: Cell<bool>,
+    session_limit: Cell<usize>,
     scroll: Cell<f64>, // vertical scroll amount of the list area (>=0, pixels the content shifts up)
     // Mouse hover: x/y within the view + whether inside the view (used for row highlight / dual-button split / hover "⋯").
     hover_x: Cell<f64>,
@@ -298,6 +309,8 @@ pub struct SidebarIvars {
     // Search: query string + whether in search (focused) state.
     query: RefCell<String>,
     searching: Cell<bool>,
+    preview: Cell<Option<u64>>,
+    unfiltered_scroll: Cell<f64>,
     // How far the search box is unrolled, 0..1. Its own value rather than a function of
     // `searching`, because the two disagree for exactly as long as the animation runs — which is
     // the point: `searching` is where the box is going, this is where it is.
@@ -337,6 +350,16 @@ enum EditKind {
 enum Editing {
     Tab(u64),
     Group(usize),
+}
+
+impl Editing {
+    fn matches(self, row: Press) -> bool {
+        match (self, row) {
+            (Self::Group(a), Press::Group(b)) => a == b,
+            (Self::Tab(a), Press::Tab(b, _)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 declare_class!(
@@ -456,6 +479,7 @@ declare_class!(
         // somewhere else would be a trap.
         #[method(resignFirstResponder)]
         fn resign_first_responder(&self) -> bool {
+            self.ivars().preview.set(None);
             self.ivars().editing.set(None);
             self.ivars().edit_buf.borrow_mut().clear();
             self.reset_input();
@@ -558,6 +582,7 @@ impl SidebarView {
             cur_x: Cell::new(0.0),
             cur_y: Cell::new(0.0),
             dragging: Cell::new(false),
+            session_limit: Cell::new(PAGE_SIZE),
             scroll: Cell::new(0.0),
             hover_x: Cell::new(-1.0),
             hover_y: Cell::new(-1.0),
@@ -566,6 +591,8 @@ impl SidebarView {
             tracking_added: Cell::new(false),
             query: RefCell::new(String::new()),
             searching: Cell::new(false),
+            preview: Cell::new(None),
+            unfiltered_scroll: Cell::new(0.0),
             reveal: Cell::new(0.0),
             anim: RefCell::new(None),
             editing: Cell::new(None),
@@ -642,7 +669,7 @@ impl SidebarView {
         let footer_top = self.bounds().size.height - Self::footer_height();
         let list_top = self.list_top();
         for (top, h, kind) in bands {
-            let list_row = matches!(kind, Press::Group(_) | Press::Tab(..) | Press::TabsLabel);
+            let list_row = kind.scrolls();
             if list_row && (y < list_top || y >= footer_top) {
                 continue;
             }
@@ -689,7 +716,38 @@ impl SidebarView {
     /// Build all rows. `scroll` only affects groups/tabs (the list area); search and action rows stay fixed.
     /// A list row's `top` is returned directly as a screen coordinate (scroll already subtracted), so hit testing and dragging need no further conversion.
     fn build_rows(&self, snap: &Snapshot, query: &str, scroll: f64) -> Vec<Row> {
-        let q = query.to_lowercase();
+        let limit = &self.ivars().session_limit;
+        let page = if query.is_empty() {
+            let (visible, more) = Self::page(snap, limit.get());
+            limit.set(visible);
+            more.then_some(visible)
+        } else {
+            None
+        };
+        self.layout_rows(snap, query, scroll, page)
+    }
+
+    // Count only expanded sessions. Keyboard navigation can select a later page.
+    fn page(snap: &Snapshot, limit: usize) -> (usize, bool) {
+        let mut visible = limit;
+        let mut total = 0;
+        for item in &snap.items {
+            let tabs = match item {
+                ItemSnap::Tab(t) => std::slice::from_ref(t),
+                ItemSnap::Group(g) if !g.collapsed => g.tabs.as_slice(),
+                _ => continue,
+            };
+            for tab in tabs {
+                total += 1;
+                if snap.active == Some(tab.id) && total > visible {
+                    visible = total;
+                }
+            }
+        }
+        (visible, total > visible)
+    }
+
+    fn layout_rows(&self, snap: &Snapshot, query: &str, scroll: f64, page: Option<usize>) -> Vec<Row> {
         let mut rows = Vec::new();
         let mut y = TOP_INSET;
         // Search box (label holds the current query; drawn specially in render). Only while the
@@ -718,32 +776,46 @@ impl SidebarView {
         // and loose sessions sharing one ordered list, this is the title of the whole list rather
         // than the header of one half of it — and it stays the anchor a drop can aim at when the
         // list is empty.
-        rows.push(Row { top: y - scroll, h: SECTION_H, indent: PAD, label: "Sessions".to_string(), kind: Press::TabsLabel, selected: false, collapsed: false, dot: 0, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
+        rows.push(Row { top: y - scroll, h: SECTION_H, indent: PAD, label: "会话".to_string(), kind: Press::TabsLabel, selected: false, collapsed: false, dot: 0, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
         y += SECTION_H;
 
+        let start = rows.len();
+        Self::append_sessions(&mut rows, snap, query, y - scroll, page);
+        if !query.is_empty() {
+            let count = rows[start..].iter().filter(|r| matches!(r.kind, Press::Tab(..))).count();
+            rows[start - 1].label = if count == 0 { "未找到匹配的会话".into() } else { format!("搜索结果  {count}") };
+        }
+        rows
+    }
+
+    fn append_sessions(rows: &mut Vec<Row>, snap: &Snapshot, query: &str, mut y: f64, page: Option<usize>) {
+        let q = query.to_lowercase();
         // One walk of the top level, in its own order: a loose session and a group are peers here,
         // which is what lets a group be dragged in between two sessions.
-        for item in &snap.items {
+        let mut shown = 0;
+        'items: for item in &snap.items {
+            if page == Some(shown) { break; }
             match item {
                 ItemSnap::Tab(t) => {
                     if !Self::matches(t, &q) {
                         continue;
                     }
+                    shown += 1;
                     let selected = snap.active == Some(t.id);
-                    rows.push(Row { top: y - scroll, h: ROW_H, indent: TAB_INDENT, label: t.title.clone(), kind: Press::Tab(t.id, UNGROUPED), selected, collapsed: false, dot: t.dot, locked: t.locked, state: t.state, activity: t.activity, bell: t.bell, count: 0 });
+                    rows.push(Row { top: y, h: ROW_H, indent: TAB_INDENT, label: t.title.clone(), kind: Press::Tab(t.id, UNGROUPED), selected, collapsed: false, dot: t.dot, locked: t.locked, state: t.state, activity: t.activity, bell: t.bell, count: 0 });
                     y += ROW_H;
                 }
                 ItemSnap::Group(g) => {
                     // Filter: when the query is non-empty, keep only tabs whose title matches, and hide groups with no match.
-                    let matched: Vec<&TabSnap> = g.tabs.iter().filter(|t| Self::matches(t, &q)).collect();
-                    if !q.is_empty() && matched.is_empty() {
+                    let mut matched = g.tabs.iter().filter(|t| Self::matches(t, &q)).peekable();
+                    if !q.is_empty() && matched.peek().is_none() {
                         continue;
                     }
                     // A count only while the group is actually hiding something. During a search its
                     // matches are listed underneath it regardless of collapsed state, so a count there
                     // would contradict what is on screen.
                     let hidden = if g.collapsed && q.is_empty() { g.tabs.len() } else { 0 };
-                    rows.push(Row { top: y - scroll, h: ROW_H, indent: PAD, label: g.name.clone(), kind: Press::Group(g.index), selected: false, collapsed: g.collapsed, dot: 0, locked: false, state: Status::Idle,
+                    rows.push(Row { top: y, h: ROW_H, indent: TAB_INDENT, label: g.name.clone(), kind: Press::Group(g.index), selected: false, collapsed: g.collapsed, dot: 0, locked: false, state: Status::Idle,
                         activity: hidden > 0 && g.tabs.iter().any(|t| t.activity),
                         bell: hidden > 0 && g.tabs.iter().any(|t| t.bell || t.state.attention()),
                         count: hidden });
@@ -753,14 +825,22 @@ impl SidebarView {
                         continue;
                     }
                     for t in matched {
+                        if page == Some(shown) { break 'items; }
+                        shown += 1;
                         let selected = snap.active == Some(t.id);
-                        rows.push(Row { top: y - scroll, h: ROW_H, indent: GROUP_TAB_INDENT, label: t.title.clone(), kind: Press::Tab(t.id, g.index), selected, collapsed: false, dot: t.dot, locked: t.locked, state: t.state, activity: t.activity, bell: t.bell, count: 0 });
+                        rows.push(Row { top: y, h: ROW_H, indent: GROUP_TAB_INDENT, label: t.title.clone(), kind: Press::Tab(t.id, g.index), selected, collapsed: false, dot: t.dot, locked: t.locked, state: t.state, activity: t.activity, bell: t.bell, count: 0 });
                         y += ROW_H;
                     }
                 }
             }
         }
-        rows
+        if page.is_some() {
+            rows.push(Row {
+                top: y, h: ROW_H, indent: 0.0, label: "加载更多".into(),
+                kind: Press::LoadMore, selected: false, collapsed: false, dot: 0,
+                locked: false, state: Status::Idle, activity: false, bell: false, count: 0,
+            });
+        }
     }
 
     /// Height of the bottom settings area (settings row + symmetric top/bottom margins).
@@ -775,7 +855,7 @@ impl SidebarView {
             top: y,
             h: FROW_H,
             indent: PAD,
-            label: "Settings".to_string(),
+            label: "设置".to_string(),
             kind: Press::StyleMenu,
             selected: false,
             collapsed: false,
@@ -812,7 +892,7 @@ impl SidebarView {
     fn max_scroll_of(&self, rows: &[Row], height: f64) -> f64 {
         let content_bottom = rows
             .iter()
-            .filter(|r| matches!(r.kind, Press::Group(_) | Press::Tab(..)))
+            .filter(|r| r.kind.scrolls())
             .map(|r| r.top + r.h)
             .fold(self.list_top(), f64::max);
         let footer_top = height - Self::footer_height();
@@ -840,7 +920,7 @@ impl SidebarView {
         self.ivars().scroll.set(scroll);
         if scroll > 0.0 {
             for r in &mut rows {
-                if matches!(r.kind, Press::Group(_) | Press::Tab(..) | Press::TabsLabel) {
+                if r.kind.scrolls() {
                     r.top -= scroll;
                 }
             }
@@ -859,11 +939,12 @@ impl SidebarView {
         // Hover hit (don't show hover highlight while dragging, to avoid overlapping the drop line).
         let hovering = self.ivars().hovering.get() && !self.ivars().dragging.get();
         let hy = self.ivars().hover_y.get();
-        let hovered = |row: &Row| hovering && hy >= row.top && hy < row.top + row.h;
+        let hovered = |row: &Row| hovering && hy >= row.top && hy < row.top + row.h
+            && (!row.kind.scrolls() || (hy >= list_top && hy < footer_top));
 
         // The fixed area (search box + action rows + bottom style row) doesn't scroll; draw directly.
         for row in &rows {
-            if !matches!(row.kind, Press::Group(_) | Press::Tab(..) | Press::TabsLabel) {
+            if !row.kind.scrolls() {
                 self.draw_row(row, w, &query, editing, hovered(row));
             }
         }
@@ -876,7 +957,7 @@ impl SidebarView {
         }
         unsafe { NSRectClip(list_rect) };
         for row in &rows {
-            if matches!(row.kind, Press::Group(_) | Press::Tab(..) | Press::TabsLabel) {
+            if row.kind.scrolls() {
                 self.draw_row(row, w, &query, editing, hovered(row));
             }
         }
@@ -956,6 +1037,18 @@ impl SidebarView {
             return;
         }
 
+        if row.kind == Press::LoadMore {
+            let fg = if hovered { text_secondary() } else { text_placeholder() };
+            let attrs = make_attrs(&self.ivars().font_small, Some(&ns_color(fg)));
+            let label = NSString::from_str(&row.label);
+            unsafe {
+                let size = label.sizeWithAttributes(Some(&attrs));
+                let point = NSPoint::new(((w - size.width) / 2.0).round(), vmid(size.height).round());
+                label.drawAtPoint_withAttributes(point, Some(&attrs));
+            }
+            return;
+        }
+
         // ---- "Sessions" session-list label (mirrors the group labels, no folder icon) ----
         // Sentence case, not uppercase micro-caps: macOS 13+ sidebar sections read "Favorites",
         // not "FAVORITES".
@@ -970,17 +1063,19 @@ impl SidebarView {
                 round_fill(inset, 7.0, &overlay(ROW_HOVER));
             }
             let folder = if row.collapsed { "folder.fill" } else { "folder" };
-            let icon = rect(row.indent, vmid(12.0), 14.0, 12.0);
+            let icon = rect(row.indent, vmid(12.0), ICON_W, 12.0);
             if row.bell {
                 draw_symbol("bell.fill", icon, dot_colors()[3].1);
             } else {
                 draw_symbol(folder, icon, if row.activity { dot_colors()[5].1 } else { text_placeholder() });
             }
-            let label_x = row.indent + 20.0;
-            draw_truncated(&row.label, rect(label_x, vmid(13.0), (w - 34.0 - label_x).max(0.0), 15.0), &self.ivars().font_section, text_placeholder());
+            let label_x = row.indent + ICON_W + 8.0;
+            let trailing = if hovered { 60.0 } else { 40.0 };
+            draw_truncated(&row.label, rect(label_x, vmid(13.0), (w - trailing - label_x).max(0.0), 15.0), &self.ivars().font_section, text_placeholder());
             // The "⋯" takes the slot on hover, the same way a session row's lock glyph yields to
             // it: the count is a standing fact and can wait until the pointer leaves.
             if hovered {
+                draw_symbol("plus", rect(w - 52.0, vmid(12.0), 16.0, 12.0), text_secondary());
                 draw_symbol("ellipsis", rect(w - 28.0, vmid(11.0), 16.0, 11.0), text_placeholder());
             } else if row.count > 0 {
                 self.draw_badge(&row.count.to_string(), w - HPAD - 8.0, row.top + row.h / 2.0);
@@ -997,13 +1092,17 @@ impl SidebarView {
             let col = text_secondary(); // theme-aligned foreground
             draw_symbol("gearshape", rect(HPAD + ip, vmid(15.0), 15.0, 15.0), col);
             let attrs = make_attrs(&self.ivars().font, Some(&ns_color(col)));
-            let ns = NSString::from_str("Settings");
+            let ns = NSString::from_str(&row.label);
             unsafe { ns.drawAtPoint_withAttributes(NSPoint::new(HPAD + ip + 22.0, vmid(16.0)), Some(&attrs)) };
             self.draw_badge("⌘,", w - HPAD - ip, row.top + row.h / 2.0);
             return;
         }
 
-        // ---- Session row (Tab) ----
+        // Keep the keyboard preview distinct from the active terminal.
+        if matches!(row.kind, Press::Tab(id, _) if self.ivars().preview.get() == Some(id)) {
+            let a = accent();
+            round_stroke(inset, 7.0, 1.0, &rgba(a.0, a.1, a.2, 0.65));
+        }
         if row.selected {
             round_fill(inset, 7.0, &overlay(if hovered { CHIP_HOVER } else { CHIP_BG }));
         } else if hovered {
@@ -1110,19 +1209,16 @@ impl SidebarView {
     /// The top-level item a drop at `y` would land *before*, or `None` for the end of the list:
     /// the first item whose block the cursor has not yet passed the middle of.
     fn top_anchor(spans: &[Span], y: f64) -> Option<TopItem> {
-        spans.iter().find(|sp| y < (sp.top + sp.bottom) / 2.0).map(|sp| sp.item)
+        spans.iter().find(|sp| sp.top == sp.bottom || y < (sp.top + sp.bottom) / 2.0).map(|sp| sp.item)
     }
 
     /// The tab inside group `gi` that a drop at `y` would land before (`None` = the group's end),
     /// skipping the dragged session itself so a same-group reorder measures the list without it.
     fn group_anchor(rows: &[Row], gi: usize, y: f64, dragged: u64) -> Option<u64> {
-        rows.iter()
-            .filter_map(|r| match r.kind {
-                Press::Tab(tid, g) if g == gi && tid != dragged => Some((tid, r.top + r.h / 2.0)),
-                _ => None,
-            })
-            .find(|(_, mid)| y < *mid)
-            .map(|(tid, _)| tid)
+        rows.iter().find_map(|r| match r.kind {
+            Press::Tab(tid, g) if g == gi && tid != dragged && (r.h == 0.0 || y < r.top + r.h / 2.0) => Some(tid),
+            _ => None,
+        })
     }
 
     /// Where a dragged session would land. Three answers, and the row under the cursor picks
@@ -1135,14 +1231,32 @@ impl SidebarView {
     /// - anything else — a loose session, the list's label, the empty space under the list — puts
     ///   it at the top level, before the item whose middle the cursor has not passed.
     fn tab_drop_target(&self, snap: &Snapshot, dragged: u64) -> DropAt {
-        let query = self.ivars().query.borrow().clone();
-        let rows = self.build_rows(snap, &query, self.scroll());
-        let y = self.ivars().cur_y.get();
-        Self::drop_at_y(&rows, dragged, y)
+        let rows = self.drop_rows(snap);
+        Self::drop_at_y(&rows, dragged, self.ivars().cur_y.get())
+    }
+
+    // Keep the first hidden items as insertion anchors at the page boundary.
+    // They have no hit area and cannot become drop targets themselves.
+    fn drop_rows(&self, snap: &Snapshot) -> Vec<Row> {
+        let query = self.ivars().query.borrow();
+        let mut rows = self.build_rows(snap, &query, self.scroll());
+        if rows.last().is_some_and(|r| r.kind == Press::LoadMore) {
+            let more = rows.pop().unwrap();
+            let all = self.layout_rows(snap, &query, self.scroll(), None);
+            let hidden = all.into_iter().skip(rows.len());
+            for mut row in hidden {
+                let top_level = Self::row_item(&row).is_some();
+                row.top = more.top;
+                row.h = 0.0;
+                rows.push(row);
+                if top_level { break; }
+            }
+        }
+        rows
     }
 
     pub fn incoming_drop(&self, snap: &Snapshot, y: f64) -> DropAt {
-        let rows = self.build_rows(snap, &self.ivars().query.borrow(), self.scroll());
+        let rows = self.drop_rows(snap);
         let at = if y < 0.0 { DropAt::Top { before: None } }
             else { Self::drop_at_y(&rows, 0, y) };
         if self.ivars().searching.get() { self.exit_search(); }
@@ -1170,7 +1284,7 @@ impl SidebarView {
 
     /// Where a dragged group would land: always a top-level position, since groups do not nest.
     fn group_drop_target(&self, snap: &Snapshot, gi: usize) -> Option<TopItem> {
-        let rows = self.build_rows(snap, "", self.scroll());
+        let rows = self.drop_rows(snap);
         let spans = Self::top_spans(&rows, Some(TopItem::Group(gi)));
         Self::top_anchor(&spans, self.ivars().cur_y.get())
     }
@@ -1187,7 +1301,7 @@ impl SidebarView {
             return None;
         }
         let query = self.ivars().query.borrow().clone();
-        let rows = self.build_rows(snap, &query, self.scroll());
+        let rows = self.drop_rows(snap);
         let list_bottom = rows
             .iter()
             .filter(|r| matches!(r.kind, Press::Group(_) | Press::Tab(..) | Press::TabsLabel))
@@ -1368,6 +1482,15 @@ impl SidebarView {
         let rows = self.build_rows(&snap, &query, 0.0);
         // None = filtered out by the search query.
         let top = rows.iter().find(|r| matches!(r.kind, Press::Tab(id, _) if id == active))?.top;
+        let s = self.scroll_into_view(&rows, top);
+        unsafe {
+            self.setNeedsDisplay(true);
+            self.displayIfNeeded();
+        }
+        Some((active, top - s))
+    }
+
+    fn scroll_into_view(&self, rows: &[Row], top: f64) -> f64 {
         let h = self.bounds().size.height;
         let (list_top, footer_top) = (self.list_top(), h - Self::footer_height());
         let mut s = self.scroll();
@@ -1377,24 +1500,55 @@ impl SidebarView {
         if top - s + ROW_H > footer_top {
             s = top + ROW_H - footer_top;
         }
-        let s = s.clamp(0.0, self.max_scroll_of(&rows, h));
+        let s = s.clamp(0.0, self.max_scroll_of(rows, h));
         self.ivars().scroll.set(s);
-        unsafe {
-            self.setNeedsDisplay(true);
-            self.displayIfNeeded();
-        }
-        Some((active, top - s))
+        s
     }
 
-    /// Scroll the list to the bottom (called after creating a group, so the new group at the end is visible).
-    pub fn scroll_to_bottom(&self) {
-        if let Some(ctrl) = self.controller() {
-            let snap = ctrl.snapshot();
-            let query = self.ivars().query.borrow().clone();
-            let h = self.bounds().size.height;
-            let max = self.max_scroll(&snap, &query, h);
-            self.ivars().scroll.set(max);
-            unsafe { self.setNeedsDisplay(true) };
+    pub fn edit_new_group(&self, gi: usize) {
+        self.start_edit(Editing::Group(gi));
+    }
+
+    // Leaving a filter can hide the edited row inside a group or on a later page.
+    fn reveal_edit(&self, ctrl: &AppController, what: Editing) {
+        let mut snap = ctrl.snapshot();
+        if let Editing::Tab(id) = what {
+            let holder = snap.items.iter().find_map(|item| match item {
+                ItemSnap::Group(g) if g.collapsed && g.tabs.iter().any(|t| t.id == id) => Some(g.index),
+                _ => None,
+            });
+            if let Some(gi) = holder {
+                ctrl.toggle_group_collapsed(gi);
+                snap = ctrl.snapshot();
+            }
+        }
+        let rows = self.layout_rows(&snap, "", 0.0, None);
+        let Some(index) = rows.iter().position(|row| what.matches(row.kind)) else { return };
+        let preceding = rows[..index].iter().filter(|r| matches!(r.kind, Press::Tab(..))).count();
+        let limit = &self.ivars().session_limit;
+        limit.set(limit.get().max(preceding + 1));
+        self.scroll_into_view(&rows, rows[index].top);
+    }
+
+    pub fn show_new_session(&self) {
+        if self.ivars().searching.get() { self.exit_search(); }
+        self.reveal_active_row();
+    }
+
+    fn target(row: Press, x: f64, w: f64, filtered: bool) -> Press {
+        if x < 0.0 || x >= w { return Press::None; }
+        match row {
+            Press::Search if filtered && x >= w - HPAD - 30.0 => Press::ClearSearch,
+            Press::Group(gi) if x >= w - 32.0 => Press::GroupMenu(gi),
+            Press::Group(gi) if x >= w - 56.0 => Press::GroupAdd(gi),
+            Press::Tab(id, _) if x >= w - 32.0 => Press::TabMenu(id),
+            Press::Tab(id, grp) => {
+                let indent = if grp == UNGROUPED { TAB_INDENT } else { GROUP_TAB_INDENT };
+                if !crate::documents::is_document(id) && x >= indent - 3.0 && x <= indent + ICON_W + 3.0 {
+                    Press::TabDot(id)
+                } else { row }
+            }
+            _ => row,
         }
     }
 
@@ -1407,43 +1561,21 @@ impl SidebarView {
         let (x, y) = (p.x, p.y);
         let w = self.bounds().size.width;
         let query = self.ivars().query.borrow().clone();
-        let mut press = self.row_at(&snap, y, &query);
+        let row = self.row_at(&snap, y, &query);
         // A press outside the focused input leaves it: the rename is abandoned, the search box drops
         // back to its resting look. A press inside the box is swallowed so the input keeps focus.
         // Both tests use the raw row hit, before the "⋯"/dot sub-areas below are split out of it.
         if let Some(what) = self.ivars().editing.get() {
             // The rename box covers its whole row, so any press on that row lands inside the box.
-            let on_edit_row = match (what, press) {
-                (Editing::Tab(a), Press::Tab(b, _)) => a == b,
-                (Editing::Group(a), Press::Group(b)) => a == b,
-                _ => false,
-            };
-            if on_edit_row {
+            if what.matches(row) {
+                self.place_caret(event, x, false);
                 self.ivars().press.set(Press::None);
                 self.ivars().dragging.set(false);
                 return;
             }
             self.cancel_rename();
         }
-        // A press elsewhere used to close the search box; it no longer does. The box is dismissed
-        // only by Esc, by ⌘F on an empty one, or by the magnifier — clicking a session while a
-        // filter is up is *using* the filter, not leaving it.
-        // When hitting the "⋯" area at the right of a group/tab row, pop up the corresponding more menu instead.
-        if x >= w - 28.0 {
-            press = match press {
-                Press::Group(gi) => Press::GroupMenu(gi),
-                Press::Tab(id, _) => Press::TabMenu(id),
-                other => other,
-            };
-        }
-        // Clicking the session icon → open its color picker. It is the same target the status dot
-        // used to be, now that the icon has absorbed it.
-        if let Press::Tab(id, grp) = press {
-            let indent = if grp == UNGROUPED { 16.0 } else { 26.0 };
-            if !crate::documents::is_document(id) && x >= indent - 3.0 && x <= indent + ICON_W + 3.0 {
-                press = Press::TabDot(id);
-            }
-        }
+        let press = Self::target(row, x, w, !query.is_empty());
         self.ivars().press.set(press);
         self.ivars().start_y.set(y);
         self.ivars().cur_x.set(x);
@@ -1479,7 +1611,15 @@ impl SidebarView {
             Some(c) => c,
             None => return,
         };
-        let press = self.ivars().press.get();
+        let mut press = self.ivars().press.get();
+        let p = self.convertPoint_fromView(unsafe { event.locationInWindow() }, None);
+        if !self.ivars().dragging.get() && press != Press::None {
+            let query = self.ivars().query.borrow();
+            let row = self.row_at(&ctrl.snapshot(), p.y, &query);
+            if press != Self::target(row, p.x, self.bounds().size.width, !query.is_empty()) {
+                press = Press::None;
+            }
+        }
         if self.ivars().dragging.get() {
             match press {
                 Press::Tab(id, _) => {
@@ -1500,7 +1640,21 @@ impl SidebarView {
             }
         } else {
             match press {
-                Press::Search => self.enter_search(),
+                Press::Search => {
+                    self.enter_search();
+                    self.place_caret(event, p.x, true);
+                }
+                Press::ClearSearch => {
+                    self.enter_search();
+                    let len = self.ivars().query.borrow().chars().count();
+                    self.splice(&self.ivars().query, 0, len, "", EditKind::None);
+                    self.query_changed(false);
+                }
+                Press::GroupAdd(gi) => ctrl.add_tab_in_group(gi),
+                Press::LoadMore => {
+                    let limit = &self.ivars().session_limit;
+                    limit.set(limit.get().saturating_add(PAGE_SIZE));
+                }
                 Press::NewTab => ctrl.add_tab_default(),
                 Press::NewGroup => ctrl.add_group_default(),
                 Press::Tab(id, _) => {
@@ -1546,9 +1700,7 @@ impl SidebarView {
 
     /// Draw the search box: chip fill + magnifier + placeholder/query + focus ring and caret.
     ///
-    /// Always the focused state — the row it draws only exists while the search has the keyboard
-    /// (see `build_rows`), so there is no resting appearance left to draw and no ⌘F badge to
-    /// advertise the shortcut with. That hint moved to the strip magnifier's tooltip.
+    /// The filter remains visible when the terminal takes keyboard focus.
     fn draw_search(&self, row: &Row, w: f64, query: &str) {
         // The box is always drawn at its full size and clipped to however much of it is unrolled —
         // it opens like a drawer rather than squashing, which would put the text through a 28-to-0
@@ -1584,7 +1736,7 @@ impl SidebarView {
         draw_symbol("magnifyingglass", rect(HPAD + 9.0, row.top + (row.h - 13.0) / 2.0, 13.0, 13.0), text_placeholder());
         let text_x = HPAD + 27.0;
         let (text, color) = if query.is_empty() {
-            ("Search…".to_string(), text_placeholder())
+            ("搜索名称或目录".to_string(), text_placeholder())
         } else {
             (query.to_string(), text_primary())
         };
@@ -1596,7 +1748,7 @@ impl SidebarView {
         let avail = (w - HPAD - right_pad - text_x).max(0.0);
         let caret_w = self.caret_width(query);
         let offset = (caret_w - avail).max(0.0);
-        let clip = rect(text_x, row.top, avail + right_pad, row.h);
+        let clip = rect(text_x, row.top, avail + 3.0, row.h);
         let ctx = unsafe { NSGraphicsContext::currentContext() };
         if let Some(c) = &ctx {
             unsafe { c.saveGraphicsState() };
@@ -1617,7 +1769,9 @@ impl SidebarView {
         // "esc" at the right, the way the box used to advertise ⌘F. Only while the box holds the
         // keyboard, because that is the only time Esc reaches it — otherwise the key belongs to the
         // terminal and the hint would be advertising someone else's shortcut.
-        if focused {
+        if !query.is_empty() {
+            draw_symbol("xmark.circle.fill", rect(w - HPAD - 23.0, row.top + 7.0, 14.0, 14.0), text_placeholder());
+        } else if focused {
             self.draw_badge("esc", w - HPAD - 9.0, row.top + row.h / 2.0);
         }
         if let Some(c) = &outer {
@@ -1657,6 +1811,29 @@ impl SidebarView {
         if let Some(c) = &ctx {
             unsafe { c.restoreGraphicsState() };
         }
+    }
+
+    fn place_caret(&self, event: &NSEvent, x: f64, search: bool) {
+        let Some(buf) = self.active_buf() else { return };
+        let text = buf.borrow();
+        if unsafe { event.clickCount() } >= 2 {
+            self.select_all(&text);
+        } else {
+            let left = HPAD + if search { 27.0 } else { 9.0 };
+            let right = HPAD + 9.0 + if search { ESC_HINT_W } else { 0.0 };
+            let offset = (self.caret_width(&text) - (self.bounds().size.width - left - right)).max(0.0);
+            let target = x - left + offset;
+            let mut lo = 0;
+            let mut hi = text.chars().count();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let center = (self.text_width(&text, mid) + self.text_width(&text, mid + 1)) / 2.0;
+                if target < center { hi = mid; } else { lo = mid + 1; }
+            }
+            let shift = unsafe { event.modifierFlags() }.contains(NSEventModifierFlags::NSEventModifierFlagShift);
+            self.move_caret(lo, shift);
+        }
+        unsafe { self.setNeedsDisplay(true) };
     }
 
     /// Glyph width of the substring before the caret, for cursor positioning (uses the sidebar font).
@@ -1838,6 +2015,7 @@ impl SidebarView {
 
     /// Enter search state and redraw (⌘F triggered from the menu).
     pub fn begin_search(&self) {
+        if self.ivars().editing.get().is_some() { self.commit_rename(); }
         // ⌘F on a box that is already open, still empty and still holding the keyboard closes it
         // again: the same key that opened it, and with nothing typed there is nothing to lose by
         // doing so. With a query in it the box stays — that text is the user's work, and ⌘F is not
@@ -1856,7 +2034,36 @@ impl SidebarView {
         unsafe { self.setNeedsDisplay(true) };
     }
 
+    fn query_changed(&self, was_empty: bool) {
+        self.ivars().preview.set(None);
+        if was_empty { self.ivars().unfiltered_scroll.set(self.scroll()); }
+        self.ivars().scroll.set(if self.ivars().query.borrow().is_empty() {
+            self.ivars().unfiltered_scroll.get()
+        } else { 0.0 });
+    }
+
+    fn preview_result(&self, previous: bool) {
+        let Some(ctrl) = self.controller() else { return };
+        let snap = ctrl.snapshot();
+        let rows = self.build_rows(&snap, &self.ivars().query.borrow(), 0.0);
+        let results: Vec<_> = rows.iter().filter_map(|r| match r.kind {
+            Press::Tab(id, _) => Some((id, r.top)),
+            _ => None,
+        }).collect();
+        let n = results.len();
+        if n == 0 { return; }
+        let current = results.iter().position(|(id, _)| Some(*id) == self.ivars().preview.get());
+        let index = if previous { (current.unwrap_or(0) + n - 1) % n } else { current.map_or(0, |i| (i + 1) % n) };
+        let (id, top) = results[index];
+        self.ivars().preview.set(Some(id));
+        self.scroll_into_view(&rows, top);
+    }
+
     fn exit_search(&self) {
+        if !self.ivars().query.borrow().is_empty() {
+            self.ivars().scroll.set(self.ivars().unfiltered_scroll.get());
+        }
+        self.ivars().preview.set(None);
         self.set_searching(false);
         self.ivars().query.borrow_mut().clear();
         self.reset_input();
@@ -1889,8 +2096,21 @@ impl SidebarView {
             53 if editing => self.cancel_rename(),        // Esc
             53 => self.exit_search(),
             36 | 76 if editing => self.commit_rename(),   // Return / Enter
-            36 | 76 => self.navigate(Navigation::Number(1)),
-            _ => self.text_key(buf, event, code),
+            125 | 126 if !editing => self.preview_result(code == 126),
+            36 | 76 => {
+                if let Some(id) = self.ivars().preview.take() {
+                    if let Some(ctrl) = self.controller() {
+                        ctrl.select(id);
+                        self.reveal_active_row();
+                    }
+                } else { self.navigate(Navigation::Number(1)); }
+            }
+            _ if editing => self.text_key(buf, event, code),
+            _ => {
+                let before = buf.borrow().clone();
+                self.text_key(buf, event, code);
+                if *buf.borrow() != before { self.query_changed(before.is_empty()); }
+            }
         }
         unsafe { self.setNeedsDisplay(true) };
     }
@@ -2142,9 +2362,11 @@ impl SidebarView {
         self.set_searching(false);
         self.ivars().query.borrow_mut().clear();
         self.ivars().editing.set(Some(what));
-        self.ivars().caret.set(init.chars().count()); // caret at end of the initial name
-        *self.ivars().edit_buf.borrow_mut() = init;
+        self.ivars().preview.set(None);
         self.reset_input();
+        self.select_all(&init);
+        *self.ivars().edit_buf.borrow_mut() = init;
+        self.reveal_edit(ctrl, what);
         ctrl.focus_sidebar();
         unsafe { self.setNeedsDisplay(true) };
     }
@@ -2260,6 +2482,58 @@ mod tests {
             ],
             style: 0,
         }
+    }
+
+    #[test]
+    fn group_controls_and_filter_clear_have_distinct_hit_areas() {
+        let group = Press::Group(2);
+        let w = 240.0;
+        assert!(SidebarView::target(group, w - 70.0, w, false) == group);
+        assert!(SidebarView::target(group, w - 44.0, w, false) == Press::GroupAdd(2));
+        assert!(SidebarView::target(group, w - 20.0, w, false) == Press::GroupMenu(2));
+        assert!(SidebarView::target(group, w, w, false) == Press::None);
+        assert!(SidebarView::target(Press::Search, w - 21.0, w, false) == Press::Search);
+        assert!(SidebarView::target(Press::Search, w - 21.0, w, true) == Press::ClearSearch);
+    }
+
+    #[test]
+    fn paging_counts_only_visible_tabs_and_reveals_keyboard_selection() {
+        let mut snap = navigation_fixture();
+        snap.active = None;
+        assert_eq!(SidebarView::page(&snap, 2), (2, false));
+        if let ItemSnap::Group(g) = &mut snap.items[1] { g.collapsed = false; }
+        assert_eq!(SidebarView::page(&snap, 2), (2, true));
+        let mut rows = Vec::new();
+        SidebarView::append_sessions(&mut rows, &snap, "", 0.0, Some(2));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].indent, rows[1].indent);
+        assert!(rows[2].indent > rows[1].indent);
+        assert!(rows[3].kind == Press::LoadMore && rows[3].kind.scrolls());
+        snap.active = Some(3);
+        assert_eq!(SidebarView::page(&snap, 2), (3, false));
+        rows.clear();
+        SidebarView::append_sessions(&mut rows, &snap, "", 0.0, None);
+        assert!(rows.last().unwrap().selected);
+    }
+
+    #[test]
+    fn search_includes_collapsed_sessions_and_omits_load_more() {
+        let mut rows = Vec::new();
+        SidebarView::append_sessions(&mut rows, &navigation_fixture(), "claude", 0.0, None);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].kind == Press::Tab(2, 0));
+    }
+
+    #[test]
+    fn drops_at_a_page_boundary_stay_before_hidden_sessions() {
+        let mut rows = rows();
+        for r in &mut rows[4..] {
+            r.top = ROW_H * 4.0;
+            r.h = 0.0;
+        }
+        let spans = SidebarView::top_spans(&rows, None);
+        assert!(matches!(SidebarView::top_anchor(&spans, 999.0), Some(TopItem::Tab(4))));
+        assert_eq!(SidebarView::group_anchor(&rows, 0, 999.0, 1), Some(3));
     }
 
     #[test]

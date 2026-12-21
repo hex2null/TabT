@@ -1,6 +1,6 @@
 [package]
 name = "tabt-app"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 
@@ -85,6 +85,8 @@ objc2-app-kit = { version = "0.2", features = [
     "NSToolbarItem",
 ] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+serde_json = "1"
+shlex = "2"
 
 [build-dependencies]
 cc = "1.13.0"
