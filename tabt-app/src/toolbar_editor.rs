@@ -598,23 +598,23 @@ impl ToolbarEditor {
             let tip = toolbar::entry(key).map(|e| e.tip.to_owned()).or_else(|| crate::launcher::get(key).map(|t| t.name))?;
             let action = if dragging {
                 match target {
-                    DropAt::Insert(..) => "松开放置",
-                    DropAt::Remove => "松开移除",
-                    DropAt::Cancel => "松开取消",
+                    DropAt::Insert(..) => "Drop here",
+                    DropAt::Remove => "Drop to remove",
+                    DropAt::Cancel => "Release to cancel",
                 }
             } else if matches!(hover, Press::Row(..)) {
-                "拖动排序，拖出移除"
+                "Drag to reorder or drag out to remove"
             } else if rows[*g].contains(key) {
-                "点击隐藏"
+                "Click to hide"
             } else {
-                "点击添加"
+                "Click to add"
             };
-            let edit = if *g == 0 && !dragging { "   ·   右键编辑或复制" } else { "" };
+            let edit = if *g == 0 && !dragging { "   ·   Right-click to edit or copy" } else { "" };
             Some(format!("{tip}   ·   {action}{edit}"))
         });
         draw_text(
             hint.as_deref()
-                .unwrap_or("点击显示或隐藏，拖动调整顺序。右键点击启动工具可编辑或复制。"),
+                .unwrap_or("Click to toggle. Drag to reorder. Right-click a launcher to edit or copy."),
             NSPoint::new(PAD_X, 6.0),
             &caption,
             &secondary,
@@ -734,7 +734,7 @@ impl ToolbarEditor {
                 .map(|c| (c.redComponent(), c.greenComponent(), c.blueComponent()))
                 .unwrap_or(tone)
         };
-        draw_text("全部工具", NSPoint::new(PAD_X, self.palette_top()), &heading, &primary);
+        draw_text("All Tools", NSPoint::new(PAD_X, self.palette_top()), &heading, &primary);
         for (g, group) in toolbar::Group::ALL.iter().enumerate() {
             draw_text(
                 group.label(),

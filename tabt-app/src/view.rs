@@ -89,6 +89,7 @@ pub struct TermViewIvars {
     focused: Cell<bool>,
     // Mutable: `restart()` swaps in a fresh fd after the previous shell has ended.
     master_fd: Cell<RawFd>,
+    channel: RefCell<std::rc::Weak<io::Channel>>,
     // Font/metrics come from the global crate::settings (changing the font takes effect immediately for all terminals).
     // Multi-tab support: this tab's id + callbacks. When there is no callback (default), end falls back to exiting the whole process.
     tab_id: Cell<u64>,
@@ -112,6 +113,7 @@ pub struct TermViewIvars {
     // rows, so the highlight stays on the selected text while the scrollback viewport moves. The
     // top viewport row is `Grid::view_base()`; see `Grid::buf_cell`.
     // Equal anchor/head = empty selection.
+    search_selection: Cell<bool>,
     sel_anchor: Cell<Option<(usize, usize)>>,
     sel_head: Cell<Option<(usize, usize)>>,
     // IME composition (preedit): the in-progress marked text drawn inline at the cursor.
@@ -199,7 +201,6 @@ declare_class!(
                 return;
             }
 
-            let fd = self.ivars().master_fd.get();
             let flags = unsafe { event.modifierFlags() };
             let cmd = flags.contains(NSEventModifierFlags::NSEventModifierFlagCommand);
             let ctrl = flags.contains(NSEventModifierFlags::NSEventModifierFlagControl);
@@ -232,7 +233,7 @@ declare_class!(
                 // Special keys (arrows, Tab/⇧Tab, Return, Delete, Esc, function keys) must send precise
                 // terminal byte sequences rather than characters() (which yields private-use code points).
                 if let Some(seq) = self.key_seq(event) {
-                    unsafe { write_all(fd, seq) };
+                    self.enqueue(seq);
                     return;
                 }
                 // Control chords: handle BEFORE the input system, otherwise AppKit's emacs-style default
@@ -242,7 +243,7 @@ declare_class!(
                     if let Some(s) = unsafe { event.characters() } {
                         let bytes = s.to_string().into_bytes();
                         if !bytes.is_empty() {
-                            unsafe { write_all(fd, &bytes) };
+                            self.enqueue(&bytes);
                         }
                     }
                     return;
@@ -253,8 +254,8 @@ declare_class!(
                     let key = unsafe { event.charactersIgnoringModifiers() }
                         .map(|s| s.to_string().to_ascii_lowercase());
                     match key.as_deref() {
-                        Some("c") => return unsafe { write_all(fd, b"\x03") },
-                        Some("v") => return unsafe { write_all(fd, b"\x16") },
+                        Some("c") => return self.enqueue(b"\x03"),
+                        Some("v") => return self.enqueue(b"\x16"),
                         _ => {}
                     }
                 }
@@ -289,6 +290,7 @@ declare_class!(
                 }
                 return;
             }
+            self.ivars().search_selection.set(false);
             let c = self.cell_at(event);
             self.ivars().sel_anchor.set(Some(c));
             self.ivars().sel_head.set(Some(c));
@@ -423,7 +425,7 @@ declare_class!(
             // them there would make the escape hatch do nothing at all.
             if let Some(keys) = self.ivars().grid.borrow().alt_scroll_keys(lines) {
                 if !self.ivars().ended.get() {
-                    unsafe { write_all(self.ivars().master_fd.get(), &keys) };
+                    self.enqueue(&keys);
                 }
                 return;
             }
@@ -448,31 +450,28 @@ declare_class!(
 
         #[method(paste:)]
         fn paste_action(&self, _sender: Option<&AnyObject>) {
-            let s = unsafe {
-                NSPasteboard::generalPasteboard().stringForType(NSPasteboardTypeString)
+            let s = unsafe { NSPasteboard::generalPasteboard().stringForType(NSPasteboardTypeString) };
+            let Some(s) = s.filter(|s| !s.is_empty()) else {
+                return self.enqueue(b"\x16");
             };
-            let bytes = s.map(|s| s.to_string().into_bytes()).unwrap_or_default();
-            let fd = self.ivars().master_fd.get();
-            // Nothing textual on the pasteboard — a screenshot, say. ⌘V would do nothing at all,
-            // so hand the chord to the program as ⌃V instead: that is the key TUIs which read the
-            // clipboard themselves (Claude Code's image paste) listen for. Raw, not bracketed:
-            // it is a keystroke, not a paste.
-            if bytes.is_empty() {
-                unsafe { write_all(fd, b"\x16") };
-                return;
+            if s.len() > 4 * 1024 * 1024 {
+                return io::reject();
             }
-            // Bracketed paste (DECSET 2004): wrap the paste so the program can tell it
-            // apart from typed keystrokes, e.g. a shell won't try to execute each
-            // newline-terminated line of a multi-line paste immediately.
-            if self.ivars().grid.borrow().bracketed_paste() {
-                unsafe {
-                    write_all(fd, b"\x1b[200~");
-                    write_all(fd, &bytes);
-                    write_all(fd, b"\x1b[201~");
+            let text = s.to_string();
+            let bracketed = self.ivars().grid.borrow().bracketed_paste();
+            let Some(bytes) = io::paste(&text, bracketed) else {
+                return io::reject();
+            };
+            if !bracketed && text.contains(['\r', '\n']) {
+                let session = self.ivars().channel.borrow().clone();
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                if !crate::app::confirm_paste(mtm) || !session.ptr_eq(&self.ivars().channel.borrow()) {
+                    return;
                 }
-            } else {
-                unsafe { write_all(fd, &bytes) };
             }
+            self.enqueue(&bytes);
         }
 
         #[method(selectAll:)]
@@ -501,7 +500,7 @@ declare_class!(
             let text = ns_input_string(string);
             self.ivars().marked_text.borrow_mut().clear();
             if !text.is_empty() {
-                unsafe { write_all(self.ivars().master_fd.get(), text.as_bytes()) };
+                self.enqueue(text.as_bytes());
             }
             unsafe { self.setNeedsDisplay(true) };
         }
@@ -606,6 +605,7 @@ impl TermView {
             grid: RefCell::new(Grid::new(cols, rows)),
             focused: Cell::new(false),
             master_fd: Cell::new(master_fd),
+            channel: RefCell::default(),
             tab_id: Cell::new(0),
             close_ctx: Cell::new(std::ptr::null()),
             end_fn: Cell::new(None),
@@ -620,6 +620,7 @@ impl TermView {
             mouse_held: RefCell::new(Vec::new()),
             mouse_last_cell: Cell::new(None),
             tracking_added: Cell::new(false),
+            search_selection: Cell::new(false),
             sel_anchor: Cell::new(None),
             sel_head: Cell::new(None),
             marked_text: RefCell::new(String::new()),
@@ -652,6 +653,50 @@ impl TermView {
         self.clear_selection();
     }
 
+    pub fn set_history_budget(&self, bytes: usize) {
+        let old = self.grid().history_len();
+        self.ivars().grid.borrow_mut().set_history_budget(bytes);
+        if self.grid().history_len() != old {
+            self.clear_selection();
+            unsafe { self.setNeedsDisplay(true) };
+        }
+    }
+
+    pub fn resize_to_frame(&self) {
+        self.on_resize(self.bounds().size);
+        unsafe { self.setNeedsDisplay(true) };
+    }
+
+    pub fn restore_text(&self, text: &str) {
+        if text.is_empty() { return; }
+        // Never replay escape sequences or send saved content to a shell.
+        let mut grid = self.ivars().grid.borrow_mut();
+        for line in text.lines() {
+            let clean: String = line.chars().filter(|c| !c.is_control()).collect();
+            grid.feed(clean.as_bytes());
+            grid.feed(b"\r\n");
+        }
+        grid.feed("── Previous session ──\r\n".as_bytes());
+    }
+
+    pub fn highlight_line(&self, row: usize, cols: usize, alt: bool, expected: &str, range: Option<(usize,usize)>) -> bool {
+        let mut g = self.ivars().grid.borrow_mut();
+        if g.cols != cols || g.alt_screen() != alt || row < g.buf_top() || row >= g.buf_end() { return false; }
+        let line: String = (0..cols).map(|col| g.buf_cell(col,row).ch).filter(|c| *c != '\0').collect();
+        if line.trim_end() != expected { return false; }
+        let delta = g.view_base() as isize - row as isize + (g.rows/2) as isize;
+        g.scroll_view(delta);
+        let (first,last) = match range {
+            Some((start,len)) => match_columns(&g,row,start,len),
+            None => (0,cols-1),
+        };
+        self.ivars().search_selection.set(true);
+        self.ivars().sel_anchor.set(Some((first,row)));
+        self.ivars().sel_head.set(Some((last,row)));
+        unsafe { self.setNeedsDisplay(true) };
+        true
+    }
+
     /// Re-lay-out the grid to new cols/rows (called by the controller after a font change).
     pub fn resize_grid(&self, cols: usize, rows: usize) {
         self.ivars().grid.borrow_mut().resize(cols, rows);
@@ -661,6 +706,7 @@ impl TermView {
     /// Clear the mouse selection. Must be called after the grid size changes: the old selection coordinates may be out of bounds, and if they linger they cause
     /// a subsequent copy (grid.cell(c,r) inside selected_text) to panic on an out-of-bounds access.
     fn clear_selection(&self) {
+        self.ivars().search_selection.set(false);
         self.ivars().sel_anchor.set(None);
         self.ivars().sel_head.set(None);
     }
@@ -723,7 +769,7 @@ impl TermView {
         if snapped {
             unsafe { self.setNeedsDisplay(true) };
         }
-        unsafe { write_all(fd, bytes) };
+        self.enqueue(bytes);
     }
 
     /// Everything this session has produced — scrollback and screen — as text (Shell → Export Text).
@@ -865,7 +911,7 @@ impl TermView {
         Some(seq)
     }
 
-    /// GCD dispatch source fires: drain all readable data from the master, feed it to the Grid, then request a redraw.
+    /// GCD dispatch source fires: read a bounded batch from the master, feed it to the Grid, then request a redraw.
     fn on_readable(&self) {
         if self.ivars().ended.get() {
             return; // Already ended: EOF/read errors keep firing on the dead fd, ignore them
@@ -873,7 +919,11 @@ impl TermView {
         let fd = self.ivars().master_fd.get();
         let mut buf = [0u8; 8192];
         let mut dirty = false;
-        loop {
+        let start = std::time::Instant::now();
+        for _ in 0..32 {
+            if start.elapsed() >= std::time::Duration::from_millis(4) {
+                break;
+            }
             let r = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
             if r > 0 {
                 let replies = {
@@ -884,7 +934,7 @@ impl TermView {
                 // DSR/DA replies (cursor-position/device-attribute queries) go back to the PTY
                 // exactly like a keystroke would — some programs block waiting for one.
                 if !replies.is_empty() {
-                    unsafe { write_all(fd, &replies) };
+                    self.enqueue(&replies);
                 }
                 dirty = true;
             } else if r == 0 {
@@ -905,8 +955,10 @@ impl TermView {
             self.ivars().output_seq.set(self.ivars().output_seq.get().wrapping_add(1));
             // Output means the cursor is where the eye is: show it, whatever half of the blink
             // cycle the timer left it in.
-            settings::show_cursor_phase();
-            unsafe { self.setNeedsDisplay(true) };
+            if unsafe { self.window().is_some() && !self.isHidden() } {
+                settings::show_cursor_phase();
+                unsafe { self.setNeedsDisplay(true) };
+            }
             self.notify_meta_if_changed();
         }
     }
@@ -958,6 +1010,10 @@ impl TermView {
     /// search/rename (see `resignFirstResponder` there). Skipped when already focused, because
     /// `makeFirstResponder` relays out the titlebar (see the traffic-light note in `app.rs`).
     fn take_focus(&self) {
+        let ctx = self.ivars().close_ctx.get();
+        if !ctx.is_null() {
+            unsafe { &*ctx.cast::<crate::app::AppController>() }.focus_pane(self.ivars().tab_id.get());
+        }
         let window = match self.window() {
             Some(w) => w,
             None => return,
@@ -1030,7 +1086,7 @@ impl TermView {
         if bytes.is_empty() || self.ivars().ended.get() {
             return;
         }
-        unsafe { write_all(self.ivars().master_fd.get(), bytes) };
+        self.enqueue(bytes);
     }
 
     /// Report a button press, returning whether the application took the event. When it did, the
@@ -1139,7 +1195,7 @@ impl TermView {
     fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
         let a = self.ivars().sel_anchor.get()?;
         let h = self.ivars().sel_head.get()?;
-        if a == h {
+        if a == h && !self.ivars().search_selection.get() {
             return None;
         }
         Some(if (a.1, a.0) <= (h.1, h.0) { (a, h) } else { (h, a) })
@@ -1604,35 +1660,8 @@ pub(crate) fn draw_truncated(text: &str, rect: NSRect, font: &Retained<NSFont>, 
     }
 }
 
-/// Reader handle: holds the dispatch source, used to cancel it when the tab closes, to prevent the reader from continuing to fire
-/// on a closed fd / released view.
-pub struct ReaderToken(dispatch::Source);
-
-/// Attach a reader on the main queue: calls back `on_readable` when the PTY master is readable.
-///
-/// `view`'s lifetime is managed by AppController (stored in its model) and covers the reader's lifespan,
-/// so using a raw pointer as the dispatch context is safe. Returns a handle for cancellation on close.
-pub fn attach_reader(view: &TermView) -> ReaderToken {
-    extern "C" fn handler(ctx: *mut c_void) {
-        let view: &TermView = unsafe { &*(ctx as *const TermView) };
-        view.on_readable();
-    }
-    let fd = view.ivars().master_fd.get();
-    unsafe {
-        let queue: dispatch::Queue = &dispatch::_dispatch_main_q as *const _ as *mut _;
-        let ty: dispatch::SourceType = &dispatch::_dispatch_source_type_read;
-        let src = dispatch::dispatch_source_create(ty, fd as usize, 0, queue);
-        dispatch::dispatch_set_context(src, view as *const TermView as *mut c_void);
-        dispatch::dispatch_source_set_event_handler_f(src, handler);
-        dispatch::dispatch_resume(src);
-        ReaderToken(src)
-    }
-}
-
-/// Cancel the reader (called when the tab closes).
-pub fn cancel_reader(t: &ReaderToken) {
-    unsafe { dispatch::dispatch_source_cancel(t.0) };
-}
+mod io;
+pub use io::{attach_reader, ReaderToken};
 
 /// Handle on a repeating main-queue timer; cancel it to stop the callbacks (see [`attach_timer`]).
 pub struct TimerToken(dispatch::Source);
@@ -1661,31 +1690,53 @@ pub fn attach_timer(interval_ms: u64, ctx: *mut c_void, handler: extern "C" fn(*
     }
 }
 
-/// Stop a repeating timer.
-pub fn cancel_timer(t: &TimerToken) {
-    unsafe { dispatch::dispatch_source_cancel(t.0) };
+thread_local! {
+    static PRESSURE: Cell<usize> = const { Cell::new(1) };
 }
 
-unsafe fn write_all(fd: RawFd, mut data: &[u8]) {
-    while !data.is_empty() {
-        let w = libc::write(fd, data.as_ptr().cast(), data.len());
-        if w <= 0 {
-            match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::EINTR) => continue,
-                // The master is non-blocking: when the TTY input buffer is full it returns EAGAIN. Wait until it's writable, then continue,
-                // otherwise a large paste would be silently truncated.
-                Some(libc::EAGAIN) => {
-                    let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-                    // Wait at most 2s; give up on timeout/error to avoid hanging the main thread.
-                    if libc::poll(&mut pfd, 1, 2000) <= 0 {
-                        return;
-                    }
-                    continue;
-                }
-                _ => return,
-            }
+pub fn history_pool() -> usize {
+    PRESSURE.with(|level| match level.get() {
+        4 => 64,
+        2 => 192,
+        _ => 512,
+    }) * 1024
+        * 1024
+}
+
+pub fn monitor_pressure() -> TimerToken {
+    extern "C" fn update(ctx: *mut c_void) {
+        let flags = unsafe { dispatch::dispatch_source_get_data(ctx.cast()) };
+        PRESSURE.with(|level| {
+            level.set(if flags & 4 != 0 {
+                4
+            } else if flags & 2 != 0 {
+                2
+            } else {
+                1
+            })
+        });
+    }
+    unsafe {
+        let queue = &dispatch::_dispatch_main_q as *const _ as *mut _;
+        let src = dispatch::dispatch_source_create(
+            &dispatch::_dispatch_source_type_memorypressure,
+            0,
+            1 | 2 | 4,
+            queue,
+        );
+        dispatch::dispatch_set_context(src, src.cast());
+        dispatch::dispatch_source_set_event_handler_f(src, update);
+        dispatch::dispatch_resume(src);
+        TimerToken(src)
+    }
+}
+
+impl Drop for TimerToken {
+    fn drop(&mut self) {
+        unsafe {
+            dispatch::dispatch_source_cancel(self.0);
+            dispatch::dispatch_release(self.0);
         }
-        data = &data[w as usize..];
     }
 }
 
@@ -1708,6 +1759,12 @@ pub(crate) mod dispatch {
     pub const TIME_NOW: u64 = 0;
 
     extern "C" {
+        pub static _dispatch_source_type_memorypressure: Object;
+        pub fn dispatch_source_get_data(source: Source) -> usize;
+        pub static _dispatch_source_type_write: Object;
+        pub fn dispatch_source_set_cancel_handler_f(source: Source, handler: FunctionT);
+        pub fn dispatch_release(source: Source);
+        pub fn dispatch_suspend(source: Source);
         pub static _dispatch_source_type_read: Object;
         pub static _dispatch_source_type_timer: Object;
         pub static _dispatch_main_q: Object;
@@ -1746,11 +1803,37 @@ mod tests {
                 let drawn = unsafe { line.sizeWithAttributes(Some(&attrs)) };
                 assert!(drawn.width < original.width);
                 assert!((drawn.width - cw * sample.len() as f64).abs() < 0.01);
-                for text in ["Ågj_", "中文"] {
+                for text in ["Ågj_", "\u{4e2d}\u{6587}"] {
                     let glyph = unsafe { NSString::from_str(text).sizeWithAttributes(Some(&natural)) };
                     assert!(lh >= glyph.height + 2.0);
                 }
             }
         });
+    }
+}
+
+// Cocoa search ranges count UTF-16 code units. Terminal selections count physical columns.
+fn match_columns(grid: &Grid, row: usize, start: usize, len: usize) -> (usize,usize) {
+    let mut units = 0;
+    let mut first = None;
+    for col in 0..grid.cols {
+        let c = grid.buf_cell(col,row).ch;
+        if c == '\0' { continue; }
+        if units >= start + len { return (first.unwrap_or(0), col.saturating_sub(1)); }
+        if units == start { first = Some(col); }
+        units += c.len_utf16();
+    }
+    (first.unwrap_or(0),grid.cols-1)
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    #[test]
+    fn cocoa_ranges_locate_wide_characters_in_terminal_cells() {
+        let mut grid=Grid::new(20,3);
+        grid.feed("a\u{754c}\u{9762}bc".as_bytes());
+        assert_eq!(match_columns(&grid,0,1,2),(1,4));
+        assert_eq!(match_columns(&grid,0,3,1),(5,5));
     }
 }

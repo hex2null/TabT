@@ -7,7 +7,7 @@
 
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
-use std::process::exit;
+
 use std::ptr;
 use std::sync::Once;
 
@@ -105,6 +105,13 @@ unsafe fn spawn_inner(cols: u16, rows: u16, cwd: &str, shell: &str) -> Option<(R
         return None;
     }
 
+    if !configure_pty(master, slave) {
+        warn("fcntl");
+        libc::close(master);
+        libc::close(slave);
+        return None;
+    }
+
     // Prepare paths before fork (the child only does chdir, no memory allocation after fork):
     // prefer the restored cwd, fall back to HOME.
     let home = std::env::var("HOME").ok().and_then(|h| CString::new(h).ok());
@@ -114,6 +121,8 @@ unsafe fn spawn_inner(cols: u16, rows: u16, cwd: &str, shell: &str) -> Option<(R
     let (path, argv0) = match (CString::new(shell), CString::new(login_argv0(shell))) {
         (Ok(p), Ok(a)) => (p, a),
         _ => {
+            libc::close(master);
+            libc::close(slave);
             warn("shell path");
             return None;
         }
@@ -136,9 +145,11 @@ unsafe fn spawn_inner(cols: u16, rows: u16, cwd: &str, shell: &str) -> Option<(R
             if libc::ioctl(slave, libc::TIOCSCTTY as _, 0) == -1 {
                 die("ioctl(TIOCSCTTY)");
             }
-            libc::dup2(slave, 0);
-            libc::dup2(slave, 1);
-            libc::dup2(slave, 2);
+            for target in 0..=2 {
+                if libc::dup2(slave, target) < 0 || libc::fcntl(target, libc::F_SETFD, 0) < 0 {
+                    libc::_exit(126);
+                }
+            }
             if slave > 2 {
                 libc::close(slave);
             }
@@ -161,9 +172,6 @@ unsafe fn spawn_inner(cols: u16, rows: u16, cwd: &str, shell: &str) -> Option<(R
         child_pid => {
             // ---- Parent process (GUI): keep master, hand slave to the child ----
             libc::close(slave);
-            // Non-blocking: when the GCD read source fires, drain all readable data at once, never blocking the main thread.
-            let flags = libc::fcntl(master, libc::F_GETFL, 0);
-            libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
             Some((master, child_pid))
         }
     }
@@ -184,11 +192,48 @@ pub fn foreground_job(master_fd: RawFd, shell_pid: libc::pid_t) -> Option<libc::
     (pgrp > 0 && pgrp != shell_pid).then_some(pgrp)
 }
 
-/// A child-side failure (setsid/ioctl/execv): only the freshly-forked child process exits here,
-/// never the parent GUI process, so it's safe to always terminate on these.
-fn die(ctx: &str) -> ! {
-    eprintln!("tabt: {} failed: {}", ctx, std::io::Error::last_os_error());
-    exit(1);
+unsafe fn configure_pty(master: RawFd, slave: RawFd) -> bool {
+    let flags = libc::fcntl(master, libc::F_GETFL);
+    flags >= 0
+        && libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+        && libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+        && libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+}
+
+// Never allocate, run destructors or lock stderr after fork.
+fn die(_ctx: &str) -> ! {
+    unsafe { libc::_exit(127) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pty_descriptors_are_private_and_master_is_nonblocking() {
+        unsafe {
+            let (mut master, mut slave) = (-1, -1);
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                0
+            );
+            assert!(configure_pty(master, slave));
+            for fd in [master, slave] {
+                assert_eq!(
+                    libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC,
+                    libc::FD_CLOEXEC
+                );
+            }
+            assert_ne!(libc::fcntl(master, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+            libc::close(master);
+            libc::close(slave);
+        }
+    }
 }
 
 /// A parent-side failure: log it but let the caller handle returning `None` — must never exit

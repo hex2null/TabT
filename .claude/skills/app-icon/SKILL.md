@@ -20,7 +20,7 @@ obvious-looking alternative that silently produces a broken icon.
 Hand macOS a legacy `.icns` whose artwork is an **opaque square** and it will
 shrink that square onto its own light rounded plate. The icon then reads as
 floating inside a container rather than being the container. This is what
-"图标没有填充满" looks like, and no amount of adjusting sizes or padding in the
+"the icon does not fill its canvas" looks like, and no amount of adjusting sizes or padding in the
 source art fixes it.
 
 The fix is that **the artwork must arrive already carrying the rounded-rect

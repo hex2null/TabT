@@ -117,8 +117,8 @@ impl Group {
     /// The heading the customizer shows over this group's row.
     pub fn label(self) -> &'static str {
         match self {
-            Group::Ai => "启动工具",
-            Group::Common => "会话操作",
+            Group::Ai => "Launchers",
+            Group::Common => "Session Actions",
         }
     }
 

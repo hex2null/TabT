@@ -36,6 +36,9 @@
 
 use std::collections::VecDeque;
 
+#[cfg(feature = "transfer")]
+mod transfer;
+
 /// A single screen cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "transfer", derive(serde::Serialize, serde::Deserialize))]
@@ -169,6 +172,10 @@ pub enum MouseEvent {
 /// far less than `DEFAULT_HISTORY_MAX * cols`. The live cap is per-grid and settable — see
 /// [`Grid::set_history_max`].
 pub const DEFAULT_HISTORY_MAX: usize = 5000;
+pub const HISTORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PARAMS: usize = 64;
+const MAX_REPLIES: usize = 64 * 1024;
+
 
 // Cell attribute bits.
 pub const BOLD: u8 = 1 << 0;
@@ -258,6 +265,7 @@ enum State {
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::bounded::<_, _, 1048576>"))]
     cells: Vec<Cell>,
     pub cursor: (usize, usize), // (col, row)
     // Deferred wrap: after filling the last column the cursor stays put and this
@@ -276,6 +284,7 @@ pub struct Grid {
     // ---- Alternate screen (alt screen, DECSET 47/1047/1049) ----
     // `inactive` holds the buffer not currently displayed; it is swapped with
     // `cells` when entering or leaving the alt screen.
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::bounded::<_, _, 1048576>"))]
     inactive: Vec<Cell>,
     alt: bool,
     // Cursor save dedicated to 1049 (kept separate from DECSC's `saved`, they don't interfere).
@@ -289,9 +298,14 @@ pub struct Grid {
     // Lines that scrolled off the top of the main screen, oldest first, capped at history_max.
     // Rows are trimmed of trailing blank cells; `view_cell` substitutes BLANK past a row's end.
     // The alt screen never contributes here (vim/less redraw themselves; their scrolling is not history).
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::history"))]
     history: VecDeque<Vec<Cell>>,
     // Cap on `history`, settable per grid (the app's `scrollback` setting); see `set_history_max`.
     history_max: usize,
+    #[cfg_attr(feature = "transfer", serde(skip))]
+    history_bytes: usize,
+    #[cfg_attr(feature = "transfer", serde(skip))]
+    history_budget: usize,
     // Total number of lines that have ever scrolled off the top, *including* those since evicted
     // from the capped deque. Monotonic — it is what makes `buf_cell`'s coordinates stable: the
     // deque's own indices shift down by one on every eviction at the cap, so a coordinate
@@ -334,6 +348,7 @@ pub struct Grid {
     // Power-on layout is every eighth column; HTS/TBC edit it and `resize` extends it. Kept as a
     // per-column flag rather than a stride because an application may put a stop anywhere, which
     // is the whole point of HTS.
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::bounded::<_, _, 65535>"))]
     tab_stops: Vec<bool>,
 
     // ---- Character sets ----
@@ -348,6 +363,7 @@ pub struct Grid {
     esc_intermediate: u8,
 
     // ---- Window title received via OSC ----
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::text"))]
     title: String,
     // ---- BEL seen in ground state since the last `take_bell` ----
     // Not every 0x07 counts: the byte also terminates an OSC string, and that path consumes it
@@ -355,19 +371,23 @@ pub struct Grid {
     bell: bool,
     progress_event: Option<Progress>,
     // ---- Current working directory reported via OSC 7 (local path parsed from a file:// URL) ----
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::text"))]
     cwd: String,
 
     // ---- Pending replies to write back to the PTY (DSR/DA) ----
     // This layer has no I/O of its own; the caller drains this via `take_replies()` after each
     // `feed()` and writes it to the master fd. Without a reply, programs that block waiting for
     // one (cursor-position queries, device-attribute probes used by some shells/tmux/vim) hang.
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::bounded::<_, _, 0>"))]
     replies: Vec<u8>,
 
     // ---- Parser state machine internals ----
     state: State,
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::bounded::<_, _, 64>"))]
     params: Vec<u16>,
     csi_cur: u32,   // parameter currently being accumulated
     private: u8,    // CSI private prefix byte ('?', '>', etc.), 0 if none
+    #[cfg_attr(feature = "transfer", serde(deserialize_with = "transfer::bounded::<_, _, 1024>"))]
     osc: Vec<u8>,   // OSC string buffer
     utf8_buf: [u8; 4],
     utf8_len: usize,
@@ -375,6 +395,39 @@ pub struct Grid {
 }
 
 impl Grid {
+    #[cfg(feature = "transfer")]
+    pub fn prepare_transfer(&mut self, lines: usize, budget: usize) -> bool {
+        let area = self.cols.saturating_mul(self.rows);
+        if !(1..=1_048_576).contains(&area)
+            || self.cells.len() != area
+            || self.inactive.len() != area
+            || self.cursor.0 >= self.cols
+            || self.cursor.1 >= self.rows
+            || self.scroll_top > self.scroll_bot
+            || self.scroll_bot >= self.rows
+            || self.tab_stops.len() < self.cols
+            || self.tab_stops.len() > 65535
+            || self.history.len() > 200_000
+            || self.history.len() > self.scrolled
+            || self.scrolled > isize::MAX as usize / 2
+            || self.view_offset > self.history.len()
+            || self.params.len() > MAX_PARAMS
+            || self.csi_cur > 65535
+            || self.osc.len() > 1024
+            || self.title.len() > 4096
+            || self.cwd.len() > 4096
+            || !self.replies.is_empty()
+            || !((self.utf8_need == 0 && self.utf8_len == 0)
+                || ((2..=4).contains(&self.utf8_need) && (1..self.utf8_need).contains(&self.utf8_len)))
+        {
+            return false;
+        }
+        self.history_bytes = self.history.iter().map(|row| Self::row_bytes(row)).sum();
+        self.history_max = lines;
+        self.set_history_budget(budget);
+        true
+    }
+
     pub fn new(cols: usize, rows: usize) -> Self {
         Grid {
             cols,
@@ -393,6 +446,8 @@ impl Grid {
             scroll_bot: rows.saturating_sub(1),
             history: VecDeque::new(),
             history_max: DEFAULT_HISTORY_MAX,
+            history_bytes: 0,
+            history_budget: HISTORY_BYTES,
             scrolled: 0,
             view_offset: 0,
             autowrap: true,
@@ -466,8 +521,24 @@ impl Grid {
     /// it staying monotonic.
     pub fn set_history_max(&mut self, max: usize) {
         self.history_max = max;
-        while self.history.len() > max {
-            self.history.pop_front();
+        self.trim_history();
+    }
+
+    pub fn set_history_budget(&mut self, bytes: usize) {
+        self.history_budget = bytes.min(HISTORY_BYTES);
+        self.trim_history();
+    }
+
+    fn row_bytes(row: &[Cell]) -> usize {
+        std::mem::size_of_val(row) + std::mem::size_of::<Vec<Cell>>()
+    }
+
+    fn trim_history(&mut self) {
+        while self.history.len() > self.history_max || self.history_bytes > self.history_budget {
+            let Some(row) = self.history.pop_front() else {
+                break;
+            };
+            self.history_bytes -= Self::row_bytes(&row);
         }
         self.view_offset = self.view_offset.min(self.history.len());
     }
@@ -727,7 +798,11 @@ impl Grid {
     /// Feed bytes: advance the parsing state machine one byte at a time.
     pub fn feed(&mut self, bytes: &[u8]) {
         for &b in bytes {
+            let before = self.replies.len();
             self.step(b);
+            if self.replies.len() > MAX_REPLIES {
+                self.replies.truncate(before);
+            }
         }
     }
 
@@ -1036,6 +1111,10 @@ impl Grid {
     }
 
     fn push_param(&mut self) {
+        if self.params.len() >= MAX_PARAMS {
+            self.state = State::CsiIgnore;
+            return;
+        }
         self.params.push(self.csi_cur.min(65535) as u16);
         self.csi_cur = 0;
     }
@@ -1099,7 +1178,9 @@ impl Grid {
 
     fn finalize_and_dispatch(&mut self, final_byte: u8) {
         self.push_param(); // finalize: push the last parameter (possibly the default 0)
-        self.csi_dispatch(final_byte);
+        if !matches!(self.state, State::CsiIgnore) {
+            self.csi_dispatch(final_byte);
+        }
         self.state = State::Ground;
     }
 
@@ -1390,12 +1471,9 @@ impl Grid {
         let base = r * self.cols;
         let row = &self.cells[base..base + self.cols];
         let end = row.iter().rposition(|c| *c != BLANK).map_or(0, |i| i + 1);
-        // `while`/`>=` rather than a single `==` pop: the cap is settable, so the deque can be over
-        // it when this runs (a lowered cap trims lazily as new lines arrive).
-        while self.history.len() >= self.history_max {
-            self.history.pop_front();
-        }
+        self.history_bytes += Self::row_bytes(&row[..end]);
         self.history.push_back(row[..end].to_vec());
+        self.trim_history();
         self.scrolled += 1;
         if self.view_offset > 0 {
             self.view_offset = (self.view_offset + 1).min(self.history.len());
@@ -1516,6 +1594,7 @@ impl Grid {
                 // ED 3 (xterm): whole screen *and* the scrollback.
                 self.blank_range(0, len);
                 self.history.clear();
+                self.history_bytes = 0;
                 self.view_offset = 0;
             }
             _ => {}
@@ -1820,31 +1899,42 @@ impl Grid {
     /// exactly what a selection can reach. The alternate screen has no history, so there this is
     /// just what is on screen — which is right: vim's buffer is vim's to save, not the terminal's.
     pub fn buf_text(&self) -> String {
+        self.buf_tail(usize::MAX)
+    }
+
+    /// Export only the last physical rows. Checkpoints shouldn't scan a long scrollback.
+    pub fn buf_tail(&self, limit: usize) -> String {
         // …and "no history" has to be enforced here, not assumed. `enter_alt` swaps `cells` and
         // leaves `history`/`scrolled` exactly where the main screen left them — which is what lets
         // the main screen come back intact — and `buf_cell` serves any row below `scrolled` out of
         // that history whether or not the alt screen is up. So the range has to start at the screen
         // on the alt screen, or exporting from inside vim writes the whole pre-vim scrollback and
         // then vim's frame, which is neither of the two things the user could have meant.
-        let top = if self.alt { self.scrolled } else { self.buf_top() };
-        let mut lines: Vec<String> = (top..self.scrolled + self.rows)
-            .map(|row| {
-                (0..self.cols)
-                    .map(|col| self.buf_cell(col, row).ch)
-                    .filter(|&ch| ch != '\0') // drop wide-char trailer placeholders
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect();
-        // A screen is mostly empty below the prompt; exporting that as fifty blank lines is noise.
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        let mut out = lines.join("\n");
-        if !out.is_empty() {
+        let top = if self.alt {
+            self.scrolled
+        } else {
+            self.buf_top()
+        };
+        let top = top.max(self.buf_end().saturating_sub(limit));
+        let mut out = String::new();
+        let mut end = 0;
+        for row in top..self.buf_end() {
+            let cells = if row < self.scrolled {
+                let line = &self.history[row - self.buf_top()];
+                &line[..self.cols.min(line.len())]
+            } else {
+                let start = (row - self.scrolled) * self.cols;
+                &self.cells[start..start + self.cols]
+            };
+            let start = out.len();
+            out.extend(cells.iter().map(|c| c.ch).filter(|&ch| ch != '\0'));
+            out.truncate(start + out[start..].trim_end().len());
+            if out.len() > start {
+                end = out.len() + 1;
+            }
             out.push('\n');
         }
+        out.truncate(end);
         out
     }
 
@@ -1914,6 +2004,15 @@ mod tests {
     /// main screen's, waiting to come back — and `buf_cell` will happily serve it, so the range
     /// `buf_text` walks has to exclude it explicitly.
     #[test]
+    fn snapshots_only_read_the_tail() {
+        let mut g = Grid::new(20, 3);
+        g.feed(b"first\r\nsecond\r\nthird\r\nfourth");
+        assert_eq!(g.buf_tail(2), "third\nfourth\n");
+        assert_eq!(g.buf_tail(0), "");
+        assert_eq!(g.buf_text(), "first\nsecond\nthird\nfourth\n");
+    }
+
+    #[test]
     fn buf_text_on_the_alt_screen_leaves_the_main_screens_scrollback_out() {
         let mut g = Grid::new(10, 3);
         g.set_history_max(100);
@@ -1929,6 +2028,44 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn replies_are_bounded_and_resume_after_draining() {
+        let mut g = Grid::new(10, 2);
+        g.feed(&b"\x1b[5n".repeat(50000));
+        assert_eq!(g.take_replies().len(), MAX_REPLIES);
+        g.feed(b"\x1b[5n");
+        assert_eq!(g.take_replies(), b"\x1b[0n");
+    }
+
+    #[test]
+    fn oversized_csi_is_ignored_and_printing_resumes() {
+        let mut g = Grid::new(10, 2);
+        g.feed(b"X\x1b[2");
+        for _ in 0..1000 {
+            g.feed(&[b';'; 1024]);
+        }
+        assert!(g.params.len() <= MAX_PARAMS);
+        g.feed(b"JY");
+        assert_eq!(g.cell(0, 0).ch, 'X');
+        assert_eq!(g.cell(1, 0).ch, 'Y');
+    }
+
+    #[test]
+    fn history_obeys_byte_budget_after_eviction_and_reset() {
+        let mut g = Grid::new(8, 2);
+        let limit = 2 * Grid::row_bytes(&[BLANK; 8]);
+        g.set_history_budget(limit);
+        for _ in 0..10000 {
+            g.feed(b"abcdefgh\r\n");
+        }
+        assert_eq!(g.history_len(), 2);
+        g.feed(b"\x1b[3J");
+        assert_eq!(g.history_bytes, 0);
+        g.set_history_budget(0);
+        g.feed(b"abc\r\n");
+        assert_eq!(g.history_len(), 0);
+    }
 
     #[test]
     fn print_and_wrap() {
@@ -2202,13 +2339,13 @@ mod tests {
         let mut g = Grid::new(6, 1);
         g.feed("abcdef\x1b[4h\x1b[1G\u{4e2d}".as_bytes());
         // A wide glyph occupies two cells, so two are opened and two fall off the end.
-        assert_eq!(g.to_lines()[0], "中abcd");
+        assert_eq!(g.to_lines()[0], "\u{4e2d}abcd");
     }
 
     #[test]
     fn irm_inserting_into_a_wide_glyph_blanks_both_of_its_halves() {
         let mut g = Grid::new(6, 1);
-        // Cursor on the trailing half of 中, so the insert would separate it from its lead.
+        // Cursor on the trailing half of the wide glyph, so the insert would separate it from its lead.
         g.feed("\u{4e2d}x\x1b[4h\x1b[2GZ".as_bytes());
         // Both halves become blanks (one of which is what shifts right); no orphan is left behind.
         assert_eq!(g.to_lines()[0], " Z x");
@@ -2340,7 +2477,7 @@ mod tests {
         let mut g = Grid::new(20, 1);
         // Digits and uppercase sit below 0x5f and pass through untouched, as does UTF-8 above it.
         g.feed("\x1b(0A1z\u{4e2d}".as_bytes());
-        assert_eq!(g.to_lines()[0], "A1≥中");
+        assert_eq!(g.to_lines()[0], "A1≥\u{4e2d}");
     }
 
     #[test]
@@ -2808,7 +2945,7 @@ mod tests {
         // has to be valid UTF-8, since the app slices it by chars when it sanitizes.
         let mut g = Grid::new(10, 1);
         let mut seq = b"\x1b]0;".to_vec();
-        seq.extend_from_slice("中".repeat(2000).as_bytes()); // 6000 bytes, well past the 1024 cap
+        seq.extend_from_slice("\u{4e2d}".repeat(2000).as_bytes()); // 6000 bytes, well past the 1024 cap
         seq.push(0x07);
         g.feed(&seq);
         let title = g.title();
@@ -2816,7 +2953,7 @@ mod tests {
         // The cap counts bytes and can land mid-character; from_utf8_lossy repairs that, so what
         // comes out is always printable. This is the boundary the app then re-truncates by chars.
         assert!(!title.is_empty());
-        assert!(title.starts_with('中'));
+        assert!(title.starts_with('\u{4e2d}'));
     }
 
     #[test]
@@ -2902,23 +3039,23 @@ mod tests {
         // Each CJK glyph takes two columns: the lead cell holds the char, the next is a '\0' trailer
         // flagged WIDE_TRAILER. The cursor advances by 2, keeping the grid in sync with the shell.
         let mut g = Grid::new(10, 1);
-        g.feed("你a".as_bytes());
-        assert_eq!(g.cell(0, 0).ch, '你');
+        g.feed("\u{4f60}a".as_bytes());
+        assert_eq!(g.cell(0, 0).ch, '\u{4f60}');
         assert_eq!(g.cell(1, 0).ch, '\0');
         assert_ne!(g.cell(1, 0).flags & WIDE_TRAILER, 0);
         assert_eq!(g.cell(2, 0).ch, 'a'); // 'a' lands after the 2-cell wide char, not at col 1
         assert_eq!(g.cursor, (3, 0));
-        assert_eq!(g.to_lines()[0], "你a"); // trailer placeholder is not exported
+        assert_eq!(g.to_lines()[0], "\u{4f60}a"); // trailer placeholder is not exported
     }
 
     #[test]
     fn wide_char_wraps_at_right_margin() {
         // Two columns wide, only one left: the pair must not straddle the margin — it wraps whole.
         let mut g = Grid::new(3, 2);
-        g.feed("ab你".as_bytes()); // 'a','b' fill cols 0,1; one col left → 你 wraps to row 1
+        g.feed("ab\u{4f60}".as_bytes()); // 'a','b' fill cols 0,1; one col left → the wide glyph wraps to row 1
         assert_eq!(g.cell(0, 0).ch, 'a');
         assert_eq!(g.cell(1, 0).ch, 'b');
-        assert_eq!(g.cell(0, 1).ch, '你');
+        assert_eq!(g.cell(0, 1).ch, '\u{4f60}');
         assert_eq!(g.cell(1, 1).ch, '\0');
     }
 

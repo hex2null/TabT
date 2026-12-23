@@ -36,7 +36,7 @@ void tabt_launcher_error(const char *message) {
 
 static NSTextField *label(NSView *view, NSString *text, CGFloat y) {
     NSTextField *field = [NSTextField labelWithString:text];
-    field.frame = NSMakeRect(0, y + 2, 86, 20);
+    field.frame = NSMakeRect(0, y + 2, 96, 20);
     [view addSubview:field];
     return field;
 }
@@ -48,25 +48,25 @@ char *tabt_edit_launcher(const char *initial, const char *error) {
             options:NSJSONReadingMutableContainers error:NULL];
         BOOL existing = [tool[@"key"] length] > 0;
         NSAlert *alert = [NSAlert new];
-        alert.messageText = existing ? @"编辑启动工具" : @"新建启动工具";
-        alert.informativeText = *error ? @(error) : @"参数用空格分隔，含空格的值用引号包裹。";
-        [alert addButtonWithTitle:existing ? @"保存" : @"添加到工具栏"];
-        [alert addButtonWithTitle:@"取消"].keyEquivalent = @"\033";
+        alert.messageText = existing ? @"Edit Launcher" : @"New Launcher";
+        alert.informativeText = *error ? @(error) : @"Separate arguments with spaces. Use ${cwd} and ${project} for the current directory and project root.";
+        [alert addButtonWithTitle:existing ? @"Save" : @"Add to Toolbar"];
+        [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\033";
         if (existing) {
-            [alert addButtonWithTitle:@"另存副本"];
-            [alert addButtonWithTitle:@"删除…"];
+            [alert addButtonWithTitle:@"Save a Copy"];
+            [alert addButtonWithTitle:@"Delete…"];
         }
-        NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 456, 390)];
+        NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 476, 390)];
         TabTLauncherForm *form = [TabTLauncherForm new];
         form.fields = [NSMutableDictionary dictionary];
         form.icons = [NSMutableArray array];
         form.icon = tool[@"icon"];
         NSArray *fields = @[
-            @[@"name", @"名称", @"例如 Codex Review"],
-            @[@"program", @"程序", @"codex 或可执行文件的完整路径"],
-            @[@"args", @"启动参数", @"例如 --profile review"],
-            @[@"env", @"环境变量", @"MODE=dev  PROJECT=\"My App\""],
-            @[@"cwd", @"工作目录", @"留空沿用当前目录，或输入绝对路径"]
+            @[@"name", @"Name", @"Codex Review"],
+            @[@"program", @"Program", @"codex or an absolute executable path"],
+            @[@"args", @"Arguments", @"--profile review"],
+            @[@"env", @"Environment", @"MODE=dev  PROJECT=\"My App\""],
+            @[@"cwd", @"Directory", @"Absolute path or blank for current directory"]
         ];
         CGFloat y = 361;
         for (NSArray *spec in fields) {
@@ -74,13 +74,13 @@ char *tabt_edit_launcher(const char *initial, const char *error) {
             NSTextField *field = [NSTextField textFieldWithString:tool[spec[0]] ?: @""];
             field.placeholderString = spec[2];
             field.usesSingleLineMode = YES;
-            field.frame = NSMakeRect(84, y, (y == 361 ? 246 : 370), 24);
+            field.frame = NSMakeRect(104, y, (y == 361 ? 246 : 370), 24);
             form.fields[spec[0]] = field;
             [view addSubview:field];
             y -= 33;
         }
-        NSPopUpButton *templates = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(334, 359, 124, 27) pullsDown:NO];
-        [templates addItemWithTitle:@"套用模板"];
+        NSPopUpButton *templates = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(354, 359, 124, 27) pullsDown:NO];
+        [templates addItemWithTitle:@"Template"];
         for (NSArray *item in @[@[@"Codex", @"codex", @"openai"], @[@"Claude", @"claude", @"claude"],
                 @[@"Gemini", @"gemini", @"sparkles"], @[@"Aider", @"aider", @"wand.and.stars"],
                 @[@"Cursor", @"cursor-agent", @"cursorarrow.rays"]]) {
@@ -90,13 +90,13 @@ char *tabt_edit_launcher(const char *initial, const char *error) {
         templates.target = form;
         templates.action = @selector(fill:);
         [view addSubview:templates];
-        label(view, @"打开方式", y);
-        NSSegmentedControl *mode = [NSSegmentedControl segmentedControlWithLabels:@[@"新建会话", @"当前会话"]
+        label(view, @"Launch", y);
+        NSSegmentedControl *mode = [NSSegmentedControl segmentedControlWithLabels:@[@"New Session", @"Current Session", @"Insert Only"]
             trackingMode:NSSegmentSwitchTrackingSelectOne target:nil action:nil];
-        mode.frame = NSMakeRect(82, y, 215, 25);
-        mode.selectedSegment = [tool[@"new_session"] boolValue] ? 0 : 1;
+        mode.frame = NSMakeRect(102, y, 370, 25);
+        mode.selectedSegment = [tool[@"insert_only"] boolValue] ? 2 : ([tool[@"new_session"] boolValue] ? 0 : 1);
         [view addSubview:mode];
-        label(view, @"工具图标", 155);
+        label(view, @"Icon", 155);
         NSArray *symbols = @[@"openai", @"claude", @"sparkles", @"wand.and.stars", @"cursorarrow.rays",
             @"terminal", @"chevron.left.forwardslash.chevron.right", @"command", @"bolt", @"play.fill",
             @"hammer", @"wrench.and.screwdriver", @"gearshape", @"ant", @"ladybug", @"cpu", @"memorychip",
@@ -120,7 +120,7 @@ char *tabt_edit_launcher(const char *initial, const char *error) {
             button.toolTip = symbol;
             button.bezelStyle = NSBezelStyleRegularSquare;
             [button setButtonType:NSButtonTypePushOnPushOff];
-            button.frame = NSMakeRect(84 + (i%10)*37, 154 - (i/10)*32, 34, 29);
+            button.frame = NSMakeRect(104 + (i%10)*37, 154 - (i/10)*32, 34, 29);
             button.wantsLayer = YES;
             button.layer.cornerRadius = 6;
             [form.icons addObject:button];
@@ -130,31 +130,32 @@ char *tabt_edit_launcher(const char *initial, const char *error) {
         for (NSButton *button in form.icons) {
             if ([button.identifier isEqual:form.icon]) { [form choose:button]; break; }
         }
-        NSTextField *note = [NSTextField wrappingLabelWithString:@"环境变量仅用于本次命令。配置以明文保存，命令可能进入终端历史，请勿填写密钥或密码。"];
+        NSTextField *note = [NSTextField wrappingLabelWithString:@"Variables apply only to this command. Settings are plain text and commands may appear in shell history. Keep passwords and keys out of these fields."];
         note.font = [NSFont systemFontOfSize:11];
         note.textColor = NSColor.secondaryLabelColor;
-        note.frame = NSMakeRect(0, 0, 452, 40);
+        note.frame = NSMakeRect(0, 0, 472, 40);
         [view addSubview:note];
         alert.accessoryView = view;
         alert.window.initialFirstResponder = form.fields[@"name"];
         NSInteger answer = [alert runModal];
         if (answer == NSAlertThirdButtonReturn + 1) {
             NSAlert *confirm = [NSAlert new];
-            confirm.messageText = [NSString stringWithFormat:@"删除工具“%@”？", tool[@"name"]];
-            confirm.informativeText = @"已打开的会话不受影响。";
-            [confirm addButtonWithTitle:@"取消"];
-            [confirm addButtonWithTitle:@"删除"];
+            confirm.messageText = [NSString stringWithFormat:@"Delete “%@”?", tool[@"name"]];
+            confirm.informativeText = @"Open sessions will stay active.";
+            [confirm addButtonWithTitle:@"Cancel"];
+            [confirm addButtonWithTitle:@"Delete"];
             if ([confirm runModal] != NSAlertSecondButtonReturn) return NULL;
             tool[@"key"] = @"delete";
         } else if (answer == NSAlertThirdButtonReturn) {
             tool[@"key"] = @"";
             if ([form.fields[@"name"].stringValue isEqual:tool[@"name"]])
-                form.fields[@"name"].stringValue = [tool[@"name"] stringByAppendingString:@" 副本"];
+                form.fields[@"name"].stringValue = [tool[@"name"] stringByAppendingString:@" Copy"];
         } else if (answer != NSAlertFirstButtonReturn) return NULL;
         for (NSString *key in form.fields) {
             tool[key] = [form.fields[key].stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         }
         tool[@"icon"] = form.icon;
+        tool[@"insert_only"] = [NSNumber numberWithBool:mode.selectedSegment == 2];
         tool[@"new_session"] = [NSNumber numberWithBool:mode.selectedSegment == 0];
         NSData *data = [NSJSONSerialization dataWithJSONObject:tool options:0 error:NULL];
         return data ? strdup([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String) : NULL;

@@ -73,6 +73,7 @@ const MAX_DOT: u8 = 8;
 /// hands to [`save`]. One struct rather than the tuple this used to be — it is at five fields, and
 /// `auto` is a bool next to two others that a positional form makes easy to transpose.
 pub struct TabState {
+    pub archive: u128,
     pub title: String,
     pub cwd: String,
     pub dot: u8,      // 0 = default/auto; 1..=8 = a named slot of the theme's palette (sidebar::dot_colors)
@@ -179,7 +180,7 @@ pub enum Item {
 }
 
 /// A group as parsed: name, collapsed, its tabs.
-pub type ParsedGroup = (String, bool, Vec<TabState>);
+pub type ParsedGroup = (String, bool, Vec<TabState>, u64);
 
 pub fn dir() -> PathBuf {
     let mut p = PathBuf::from(std::env::var("HOME").unwrap_or_default());
@@ -191,7 +192,14 @@ pub fn dir() -> PathBuf {
 
 struct InstanceLayout {
     path: PathBuf,
-    _lock: fs::File,
+    lock: fs::File,
+}
+
+impl Drop for InstanceLayout {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly hold another reference until exec.
+        let _ = self.lock.unlock();
+    }
 }
 
 // Hold the first free slot for the process lifetime. macOS releases the advisory lock
@@ -203,7 +211,7 @@ fn claim_layout(root: &Path) -> std::io::Result<InstanceLayout> {
         let lock = fs::File::options().create(true).truncate(false).write(true)
             .open(root.join(format!("{stem}.lock")))?;
         match lock.try_lock() {
-            Ok(()) => return Ok(InstanceLayout { path: root.join(format!("{stem}.conf")), _lock: lock }),
+            Ok(()) => return Ok(InstanceLayout { path: root.join(format!("{stem}.conf")), lock }),
             Err(std::fs::TryLockError::WouldBlock) => continue,
             Err(std::fs::TryLockError::Error(err)) => return Err(err),
         }
@@ -211,7 +219,7 @@ fn claim_layout(root: &Path) -> std::io::Result<InstanceLayout> {
     unreachable!()
 }
 
-fn file() -> Option<&'static Path> {
+pub(crate) fn file() -> Option<&'static Path> {
     static SLOT: OnceLock<Option<InstanceLayout>> = OnceLock::new();
     SLOT.get_or_init(|| claim_layout(&dir()).inspect_err(|err| {
         eprintln!("Cannot reserve a layout file: {err}");
@@ -285,7 +293,7 @@ pub fn parse(text: &str) -> Layout {
                 }
                 "group" => {
                     section = Section::Group;
-                    items.push(Item::Group((String::new(), false, Vec::new())));
+                    items.push(Item::Group((String::new(), false, Vec::new(), 0)));
                 }
                 _ => section = Section::None, // unknown section: ignore its keys
             }
@@ -369,6 +377,7 @@ pub fn parse(text: &str) -> Layout {
             Section::Group => {
                 if let Some(Item::Group(g)) = items.last_mut() {
                     match key {
+                        "project" => g.3 = value.parse().unwrap_or(0),
                         "name" => g.0 = value.to_string(),
                         "collapsed" => g.1 = truthy(value),
                         // tab / cwd / dot / lock belong to the nearest tab in this section.
@@ -392,7 +401,7 @@ pub fn parse(text: &str) -> Layout {
     if total_tabs == 0 {
         // No title: the app derives one from where the shell lands. Naming it here would make a
         // first-launch tab look like the user had chosen that name, and it would then be kept.
-        items.push(Item::Tabs(vec![TabState { title: String::new(), cwd: String::new(), dot: 0, locked: false, auto: true }]));
+        items.push(Item::Tabs(vec![TabState { archive: 0, title: String::new(), cwd: String::new(), dot: 0, locked: false, auto: true }]));
     }
 
     Layout { settings: s, items }
@@ -402,7 +411,10 @@ pub fn parse(text: &str) -> Layout {
 /// the nearest one above them.
 fn read_tab_key(tabs: &mut Vec<TabState>, key: &str, value: &str) {
     match key {
-        "tab" => tabs.push(TabState { title: value.to_string(), cwd: String::new(), dot: 0, locked: false, auto: false }),
+        "tab" => tabs.push(TabState { archive: 0, title: value.to_string(), cwd: String::new(), dot: 0, locked: false, auto: false }),
+        "archive" => {
+            if let Some(t) = tabs.last_mut() { t.archive = value.parse().unwrap_or(0); }
+        }
         "cwd" => {
             if let Some(t) = tabs.last_mut() {
                 t.cwd = value.to_string();
@@ -488,11 +500,27 @@ pub fn sanitize_path(s: &str) -> String {
 /// Write the layout back.
 pub fn save(s: &Settings, items: &[SavedItem]) {
     if let Some(path) = file() {
-        let tmp = path.with_extension("tmp");
-        if fs::write(&tmp, render(s, items)).is_ok() {
-            let _ = fs::rename(tmp, path);
-        }
+        let _ = write_private(path, render(s, items).as_bytes());
     }
+}
+
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt, time::SystemTime};
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), nonce));
+    let mut out = fs::OpenOptions::new()
+        .create_new(true)
+        .mode(0o600)
+        .write(true)
+        .open(&tmp)?;
+    let result = out.write_all(data).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Render the config text: the counterpart of [`parse`], and the whole of the write side.
@@ -505,6 +533,7 @@ fn render(s: &Settings, items: &[SavedItem]) -> String {
             // in one would corrupt it. The title arrives from OSC 0/1/2 and the cwd from OSC 7 —
             // same PTY, same possibly-remote host, same lack of any escaping to protect them.
             out.push_str(&format!("tab = {}\n", sanitize_label(&t.title)));
+            if t.archive != 0 { out.push_str(&format!("archive = {}\n", t.archive)); }
             let cwd = sanitize_path(&t.cwd);
             if !cwd.is_empty() {
                 out.push_str(&format!("cwd = {}\n", cwd));
@@ -567,10 +596,11 @@ fn render(s: &Settings, items: &[SavedItem]) -> String {
                     write_tabs(&mut out, tabs);
                 }
             }
-            Item::Group((name, collapsed, tabs)) => {
+            Item::Group((name, collapsed, tabs, project)) => {
                 out.push_str("\n[group]\n");
                 out.push_str(&format!("name = {}\n", name));
                 out.push_str(&format!("collapsed = {}\n", collapsed));
+                if *project != 0 { out.push_str(&format!("project = {project}\n")); }
                 write_tabs(&mut out, tabs);
             }
         }
@@ -599,11 +629,11 @@ mod tests {
 
     /// A pinned tab (the user named it); `auto_tab` is the derived-title counterpart.
     fn tab(title: &str, cwd: &str, dot: u8, locked: bool) -> SavedTab {
-        TabState { title: title.to_string(), cwd: cwd.to_string(), dot, locked, auto: false }
+        TabState { archive: 0, title: title.to_string(), cwd: cwd.to_string(), dot, locked, auto: false }
     }
 
     fn auto_tab(title: &str, cwd: &str) -> SavedTab {
-        TabState { title: title.to_string(), cwd: cwd.to_string(), dot: 0, locked: false, auto: true }
+        TabState { archive: 0, title: title.to_string(), cwd: cwd.to_string(), dot: 0, locked: false, auto: true }
     }
 
     /// Every session belonging to no group, in list order — each `[tabs]` run flattened, which is
@@ -674,17 +704,17 @@ mod tests {
     #[test]
     fn sanitize_keeps_punctuation_and_unicode() {
         assert_eq!(sanitize_label("make test [2/3] #ci"), "make test [2/3] #ci");
-        assert_eq!(sanitize_label("中文 ~/项目"), "中文 ~/项目");
+        assert_eq!(sanitize_label("\u{4e2d}\u{6587} ~/\u{9879}\u{76ee}"), "\u{4e2d}\u{6587} ~/\u{9879}\u{76ee}");
     }
 
     /// The cap counts characters, never bytes: an OSC title is bytes through `from_utf8_lossy`, and
     /// byte-slicing one mid-character panics — which `panic = "abort"` turns into a dead app.
     #[test]
     fn sanitize_truncates_by_characters_not_bytes() {
-        let long = "中".repeat(500);
+        let long = "\u{4e2d}".repeat(500);
         let out = sanitize_label(&long);
         assert_eq!(out.chars().count(), MAX_LABEL);
-        assert!(out.chars().all(|c| c == '中'));
+        assert!(out.chars().all(|c| c == '\u{4e2d}'));
     }
 
     /// An unusable title has to come back empty so the caller can fall through to the next rung of
@@ -755,7 +785,7 @@ mod tests {
         };
         let items = vec![
             Item::Tabs(vec![tab("Loose", "/tmp", 3, true), auto_tab("~", "/Users/me")]),
-            Item::Group(("Work".to_string(), true, vec![tab("api", "/srv", 0, false), tab("web", "", 8, false)])),
+            Item::Group(("Work".to_string(), true, vec![tab("api", "/srv", 0, false), tab("web", "", 8, false)], 0)),
         ];
 
         let back = parse(&render(&s, &items));
@@ -793,7 +823,7 @@ mod tests {
 
         let groups = groups(&back);
         assert_eq!(groups.len(), 1);
-        let (name, collapsed, tabs) = &groups[0];
+        let (name, collapsed, tabs, _) = &groups[0];
         assert_eq!(name, "Work");
         assert!(collapsed);
         assert_eq!(tabs.len(), 2);
@@ -848,12 +878,21 @@ dot = 99
     /// not merely its two halves: a `[tabs]` run written between two groups has to come back
     /// between them.
     #[test]
+    fn project_and_archive_ids_follow_their_own_rows() {
+        let original=parse("[group]\nname = A\nproject = 42\ntab = test\narchive = 77\n[tabs]\ntab = loose\n");
+        let result=parse(&render(&original.settings,&original.items));
+        assert_eq!(groups(&result)[0].3,42);
+        assert_eq!(groups(&result)[0].2[0].archive,77);
+        assert_eq!(loose(&result)[0].archive,0);
+    }
+
+    #[test]
     fn interleaved_order_round_trips() {
         let items = vec![
             Item::Tabs(vec![tab("top", "/tmp", 0, false)]),
-            Item::Group(("Work".to_string(), false, vec![tab("api", "/srv", 0, false)])),
+            Item::Group(("Work".to_string(), false, vec![tab("api", "/srv", 0, false)], 0)),
             Item::Tabs(vec![tab("middle", "/tmp", 0, false)]),
-            Item::Group(("Scratch".to_string(), true, vec![])),
+            Item::Group(("Scratch".to_string(), true, vec![], 0)),
             Item::Tabs(vec![tab("bottom", "/tmp", 0, false)]),
         ];
         let back = parse(&render(&Settings::default(), &items));

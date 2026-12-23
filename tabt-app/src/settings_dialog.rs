@@ -617,7 +617,7 @@ impl SettingsDialog {
             scroll.setDocumentView(Some(&editor));
             pane.addSubview(&scroll);
             let add = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("＋ 新建工具"), Some(self), Some(sel!(addLauncher:)), mtm,
+                &NSString::from_str("+ New Tool"), Some(self), Some(sel!(addLauncher:)), mtm,
             );
             add.setFrame(NSRect::new(NSPoint::new(crate::toolbar_editor::PAD_X - 6.0, 8.0), NSSize::new(114.0, 24.0)));
             pane.addSubview(&add);
@@ -625,7 +625,7 @@ impl SettingsDialog {
 
         let reset = unsafe {
             NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("恢复默认布局"),
+                &NSString::from_str("Restore Defaults"),
                 Some(self),
                 Some(sel!(restoreToolbar:)),
                 mtm,
@@ -646,8 +646,8 @@ impl SettingsDialog {
             button
         };
         let right = pane_w - crate::toolbar_editor::PAD_X + 6.0;
-        let undo = history_button("撤销", sel!(undoToolbar:), right - 82.0);
-        let redo = history_button("重做", sel!(redoToolbar:), right);
+        let undo = history_button("Undo", sel!(undoToolbar:), right - 82.0);
+        let redo = history_button("Redo", sel!(redoToolbar:), right);
         unsafe {
             use objc2_app_kit::NSEventModifierFlags as Flags;
             undo.setKeyEquivalent(&NSString::from_str("z"));
@@ -831,7 +831,7 @@ impl SettingsDialog {
     }
 
     /// Re-read the current settings into the controls.
-    fn seed_values(&self) {
+    pub(crate) fn seed_values(&self) {
         let ctrl = match self.controller() {
             Some(c) => c,
             None => return,

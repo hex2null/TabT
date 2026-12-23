@@ -64,7 +64,7 @@ const log = (...a) => console.log(...a);
 
 // ---------------------------------------------------------------------------
 // Safety: this session may itself be running inside a TabT window. Killing by
-// name (`killall tabt`, which is what `make run` does) would take down the
+// name would take down the
 // terminal hosting the agent. We only ever signal a pid we spawned ourselves.
 // ---------------------------------------------------------------------------
 function ancestorTabtPids() {
@@ -143,7 +143,7 @@ cd "$TABT_MARKER_CWD"
 printf '\033]7;file://%s%s\a' "$HOST" "$PWD"
 
 # 5. Render some real output (SGR + wide chars) so the window is not blank.
-print -P '%F{green}TabT driver%f: SGR + wide chars 中文 ok'
+print -P '%F{green}TabT driver%f: SGR + wide chars \u4e2d\u6587 ok'
 
 print -r -- done > "$PROOF/ready.txt"
 `;
@@ -159,8 +159,7 @@ function setupHome() {
 function launch({ fresh = true } = {}) {
   if (!existsSync(APP_BIN)) {
     throw new Error(
-      `no built app bundle found -- run \`make\` first (NOT \`make run\`: it killalls by\n` +
-      `executable name, which would take down a TabT window hosting this session).\n` +
+      `No built app bundle found. Run make first.\n` +
       `Looked for:\n${APP_BUILDS.map((b) => `  ${b.bin}`).join('\n')}`,
     );
   }
@@ -415,12 +414,12 @@ const SCENES = {
     '          \x1b(0x   x\x1b(B\r\n',
     '          \x1b(0mqqqj\x1b(B\r\n\r\n',
     // Wide glyphs, then IRM inserting *into* a wide pair -- the case that used to leave an
-    // orphan half behind. The label is 10 columns, so 中 occupies columns 11-12 (1-based) and
+    // orphan half behind. The label is 10 columns, so the wide glyph occupies columns 11-12 (1-based) and
     // CHA to 12 parks the cursor on its *trailing* half: exactly the split that has to blank
-    // both halves. Expect "IRM+wide:  Z x" -- one space where 中 was, no doubled or clipped
+    // both halves. Expect "IRM+wide:  Z x" -- one space where the glyph was, no doubled or clipped
     // glyph. Aiming at column 13 instead would land on the `x` and prove nothing.
-    'wide:     中文 CJK ok\r\n',
-    'IRM+wide: 中x\x1b[4h\x1b[12GZ\x1b[4l\r\n\r\n',
+    'wide:     \u4e2d\u6587 CJK ok\r\n',
+    'IRM+wide: \u4e2dx\x1b[4h\x1b[12GZ\x1b[4l\r\n\r\n',
     // Custom tab stops: clear the power-on set, place one at column 30, then walk to it.
     '\x1b[3g\x1b[31G\x1bH\x1b[1Gtabs:\tstop@30\r\n',
   ].join(''),

@@ -85,7 +85,12 @@ static BOOL transferFD(int socket, int *master, BOOL sending) {
     if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
         c->cmsg_len != CMSG_LEN(sizeof(int))) return NO;
     memcpy(master, CMSG_DATA(c), sizeof(int));
-    fcntl(*master, F_SETFD, FD_CLOEXEC);
+    int flags = fcntl(*master, F_GETFL);
+    if (flags < 0 || !(flags & O_NONBLOCK) || !isatty(*master) ||
+        fcntl(*master, F_SETFD, FD_CLOEXEC) < 0) {
+        close(*master);
+        return NO;
+    }
     return YES;
 }
 
@@ -100,7 +105,7 @@ enum { Terminal = 1, LiveTerminal, Markdown };
 static void receiveTab(int fd) {
     pid_t pid = trustedPeer(fd);
     Offer offer;
-    if (!pid || !exchangeBytes(fd, &offer, sizeof(offer), NO) || offer.version != 1 ||
+    if (!pid || !exchangeBytes(fd, &offer, sizeof(offer), NO) || offer.version != 2 ||
         !offer.size || offer.size > maxBytes || offer.kind < Terminal || offer.kind > Markdown) return;
     NSWindow *window = sidebar.window;
     if (!window || window.attachedSheet || NSApp.modalWindow) return;
@@ -167,7 +172,7 @@ bool tabt_send_tab(pid_t pid, const void *bytes, size_t size, int master, bool m
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
     configure(fd);
-    Offer offer = { 1, markdown ? Markdown : (master >= 0 ? LiveTerminal : Terminal), size, dropPoint };
+    Offer offer = { 2, markdown ? Markdown : (master >= 0 ? LiveTerminal : Terminal), size, dropPoint };
     char ready = 0;
     BOOL accepted = NO;
     BOOL ok = !connect(fd, (struct sockaddr *)&addr, sizeof(addr)) && trustedPeer(fd) == pid &&

@@ -5,7 +5,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/workspaces.m");
     println!("cargo:rerun-if-changed=src/transfer.m");
     println!("cargo:rerun-if-changed=src/launcher.m");
+    println!("cargo:rerun-if-changed=src/workbench.m");
+    println!("cargo:rerun-if-changed=src/history.m");
+    println!("cargo:rustc-link-lib=framework=Security");
     cc::Build::new()
+        .file("src/workbench.m")
+        .file("src/history.m")
         .file("src/documents.m")
         .file("src/workspaces.m")
         .file("src/transfer.m")

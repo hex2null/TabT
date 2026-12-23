@@ -15,13 +15,12 @@ launches an instance against a scratch `$HOME` and then reaches into it three wa
 | Screenshot | `shot` | the AppKit renderer: does the screen match the parser? | Screen Recording |
 | Keystrokes | `keys` | `tabt-app` — tabs, sidebar, menus | Accessibility |
 
-All paths below are relative to the repo root. **Read the Gotchas before `make run`** —
-it kills processes by name and can take down the terminal you are working in.
+Run the commands from the repository root.
 
 ## Prerequisites
 
-macOS with Xcode command line tools and Rust. Nothing to install beyond that; the driver
-uses only `node`, `osascript`, `screencapture` and `ps`, all of which ship with the system.
+Install Xcode Command Line Tools, Rust and Node.js on macOS. The driver also uses the
+system utilities `osascript`, `screencapture` and `ps`.
 
 `shot` and `keys` are TCC-gated: the terminal app running the driver needs **Screen
 Recording** and **Accessibility** respectively (System Settings → Privacy & Security).
@@ -32,7 +31,7 @@ node .claude/skills/run-tabt/driver.mjs doctor
 ```
 
 ```
-OK    app bundle built  -- /Users/gary/Code/tabt/dist/TabT Dev.app/Contents/MacOS/tabt-dev
+OK    app bundle built  -- <repo>/dist/TabT Dev.app/Contents/MacOS/tabt-dev
 OK    instance running  -- pid 50414
 OK    Accessibility (window bounds, needed by shot/keys)  -- x,y,w,h = 256,116,1000,620
 OK    Screen Recording (screencapture)  -- .../shots/doctor.png (331445 bytes)
@@ -119,7 +118,7 @@ Screenshots come back at Retina 2x, which is large to read; downscale before vie
 sips -Z 1000 /tmp/scene.png --out /tmp/scene-small.png
 ```
 
-Expected in that shot — the row `IRM+wide:  Z x`, one space where `中` was. A doubled or
+Expected in that shot — the row `IRM+wide:  Z x`, one space where the wide glyph was. A doubled or
 clipped glyph there means a wide-pair regression in `insert_chars`.
 
 ## Run (human path)
@@ -128,15 +127,13 @@ clipped glyph there means a wide-pair regression in `insert_chars`.
 make run
 ```
 
-Builds, bundles, **`killall tabt-dev`**, and `open`s the app. Fine when a human wants a
-window; see the first Gotcha before using it from an agent session.
+This builds and signs the development app, then opens a new instance with `open -n`.
+Existing instances keep running.
 
 ## Gotchas
 
-- **`make run` kills every `tabt-dev` by name.** If this session is hosted inside a TabT
-  Dev window, `make run` kills its own terminal mid-command. The driver never matches by
-  name: it signals only the pid it spawned, and `killOurs` refuses outright if that pid is
-  an ancestor of the driver process. Prefer `make` + `driver.mjs launch`.
+- For isolated testing use `make` followed by `driver.mjs launch`. The driver targets
+  the process it spawned and refuses to signal an ancestor of the driver.
 - **The driver runs against a scratch `$HOME`** (`$TMPDIR/tabt-driver-home`), so the real
   `~/.tabt-dev` layout is never touched and a fresh instance always comes up with exactly
   one tab. That is also why tab index 0 is unambiguous right after `launch`.

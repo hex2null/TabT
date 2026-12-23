@@ -130,7 +130,14 @@ pub fn apply_theme(card: &NSView) {
     }
 }
 
+// NSColor and CALayer use the opaque Core Graphics pointer encoding.
+enum CGColor {}
+unsafe impl objc2::encode::RefEncode for CGColor {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
+}
+
 /// `NSColor` -> `CGColorRef`, for the layer properties above.
-unsafe fn cg(color: &NSColor) -> *mut AnyObject {
+unsafe fn cg(color: &NSColor) -> *const CGColor {
     msg_send![color, CGColor]
 }

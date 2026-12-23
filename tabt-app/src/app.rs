@@ -7,6 +7,7 @@
 //! alive (main holds the `Rc` until app.run ends), the pointer stays valid.
 
 mod transfer;
+pub mod workbench;
 
 use crate::agent::{Agent, Status};
 
@@ -90,6 +91,9 @@ pub enum SessionState {
 const SAMPLE_MS: u64 = 800;
 
 struct Tab {
+    archive: u128,
+    saved_seq: Cell<Option<u64>>,
+    finished: bool,
     id: u64,
     /// The name the user gave this tab with ⌘R. Only meaningful when `pinned`; otherwise the
     /// displayed name is derived (see `Tab::display_title`).
@@ -154,6 +158,7 @@ impl Tab {
     }
 
     fn mark_seen(&mut self) {
+        self.finished = false;
         self.activity = false;
         self.bell = false;
         self.view.take_bell();
@@ -240,6 +245,7 @@ fn abbreviate_dir(path: &str) -> String {
 }
 
 struct Group {
+    project: u64,
     name: String,
     collapsed: bool, // when collapsed, the sidebar hides its tabs
     tabs: Vec<u64>,  // ordered tab ids
@@ -305,7 +311,7 @@ impl Model {
             n += 1;
             name = format!("Group {n}");
         }
-        self.items.push(Node::Group(Group { name, collapsed: false, tabs: Vec::new() }));
+        self.items.push(Node::Group(Group { project: 0, name, collapsed: false, tabs: Vec::new() }));
         gi
     }
 
@@ -478,6 +484,7 @@ pub struct Snapshot {
 }
 
 pub struct AppController {
+    bench: workbench::State,
     model: RefCell<Model>,
     window: Retained<NSWindow>,
     sidebar: Retained<SidebarView>,
@@ -524,6 +531,8 @@ pub struct AppController {
     // whole life: the blink is opt-in (Settings → Terminal) and off by default, so there would be
     // no timer at all to hang this off.
     state_timer: RefCell<Option<view::TimerToken>>,
+    _pressure: view::TimerToken,
+    history_pool: Cell<usize>,
     mtm: MainThreadMarker,
 }
 
@@ -568,6 +577,7 @@ impl AppController {
             );
         }
         let c = Rc::new(AppController {
+            bench: workbench::State::default(),
             model: RefCell::new(Model { items: Vec::new(), tabs: Vec::new(), active: None, next_id: 1 }),
             window,
             sidebar,
@@ -594,6 +604,8 @@ impl AppController {
             settings_dialog: RefCell::new(None),
             blink_timer: RefCell::new(None),
             state_timer: RefCell::new(None),
+            _pressure: view::monitor_pressure(),
+            history_pool: Cell::new(view::history_pool()),
             mtm,
         });
         // The sidebar / strip buttons / divider get the controller's raw pointer (the controller lives in an Rc, so its address is stable).
@@ -1062,6 +1074,7 @@ impl AppController {
 
     /// Load the layout from ~/.tabt and spawn a new shell for each tab.
     pub fn bootstrap(&self) {
+        self.init_bench();
         let layout = config::load();
         let cfg = &layout.settings;
         // Apply the color theme + font (both must be set before spawning tabs and computing cols/rows).
@@ -1118,21 +1131,22 @@ impl AppController {
             match item {
                 config::Item::Tabs(tabs) => {
                     for t in tabs {
-                        self.dormant_tab(None, t.title, !t.auto, &t.cwd, t.dot, t.locked);
+                        self.restore_tab(None, t);
                     }
                 }
-                config::Item::Group((name, collapsed, tabs)) => {
+                config::Item::Group((name, collapsed, tabs, project)) => {
                     let gi = {
                         let mut m = self.model.borrow_mut();
-                        m.items.push(Node::Group(Group { name, collapsed, tabs: Vec::new() }));
+                        m.items.push(Node::Group(Group { project, name, collapsed, tabs: Vec::new() }));
                         m.group_count() - 1
                     };
                     for t in tabs {
-                        self.dormant_tab(Some(gi), t.title, !t.auto, &t.cwd, t.dot, t.locked);
+                        self.restore_tab(Some(gi), t);
                     }
                 }
             }
         }
+        self.maintain_history();
         let restored = {
             let m = self.model.borrow();
             match cfg.selected_tab {
@@ -1192,6 +1206,14 @@ impl AppController {
     /// Unlike [`Self::spawn_tab`] this cannot fail: there is nothing here that touches the process
     /// table or the file descriptor table, which is the point — a restored layout of twenty tabs
     /// costs twenty grids at launch instead of twenty login shells.
+    fn restore_tab(&self, group: Option<usize>, t: config::TabState) {
+        let id = self.dormant_tab(group, t.title, !t.auto, &t.cwd, t.dot, t.locked);
+        let mut m = self.model.borrow_mut();
+        if t.archive != 0 && !m.tabs.iter().any(|a| a.archive == t.archive) {
+            if let Some(tab) = m.tabs.iter_mut().find(|a| a.id == id) { tab.archive = t.archive; }
+        }
+    }
+
     fn dormant_tab(&self, group: Option<usize>, title: String, pinned: bool, cwd: &str, dot: u8, locked: bool) -> u64 {
         self.new_tab(group, title, pinned, cwd, dot, locked, None)
     }
@@ -1236,6 +1258,9 @@ impl AppController {
 
         let mut m = self.model.borrow_mut();
         m.tabs.push(Tab {
+            archive: workbench::stamp() + u128::from(id),
+            saved_seq: Cell::new(None),
+            finished: false,
             id,
             title,
             pinned,
@@ -1267,6 +1292,7 @@ impl AppController {
             // it will eventually be spawned in, and what `save` writes back all come from here.
             spawn_cwd: if cwd.is_empty() { std::env::var("HOME").unwrap_or_default() } else { cwd.to_string() },
         });
+        rebalance_history(&m.tabs);
         let filed = match group.and_then(|gi| m.group_mut(gi)) {
             Some(g) => {
                 g.tabs.push(id);
@@ -1339,6 +1365,9 @@ impl AppController {
     }
 
     pub fn select(&self, id: u64) {
+        if self.bench.split.get().is_some_and(|(a,b,_)| id != a && id != b) {
+            self.clear_split();
+        }
         let previous = self.active_document.get().or(self.model.borrow().active);
         if documents::is_document(id) {
             if !self.documents.borrow().iter().any(|d| d.id == id) { return; }
@@ -1418,6 +1447,7 @@ impl AppController {
     /// The session keeps running (its PTY is untouched and its reader keeps feeding the grid);
     /// selecting the tab again re-mounts the view with the output it produced meanwhile.
     pub fn deselect(&self) {
+        self.clear_split();
         {
             let mut m = self.model.borrow_mut();
             if m.active.is_none() {
@@ -1441,6 +1471,7 @@ impl AppController {
     /// Mount the active tab's view into the host (remove the others), and make it the keyboard first responder.
     fn layout_active(&self) {
         let m = self.model.borrow();
+        if self.mount_split(&m) { return; }
         let active = match m.active {
             Some(a) => a,
             None => return,
@@ -1484,16 +1515,18 @@ impl AppController {
     }
 
     pub fn run_launcher(&self, tool: crate::launcher::Tool) {
-        let cmd = match tool.command() {
-            Ok(cmd) => cmd,
-            Err(e) => return crate::launcher::error(&e),
-        };
         let (active, group, cwd) = {
             let m = self.model.borrow();
             let active = m.active;
             let group = active.and_then(|id| m.group_of(id));
             let cwd = m.tabs.iter().find(|t| Some(t.id) == active).map(Tab::cwd).unwrap_or_default();
             (active, group, cwd)
+        };
+        let cwd = if cwd.is_empty() { std::env::var("HOME").unwrap_or_default() } else { cwd };
+        let project = group.and_then(|gi| self.project_for(gi)).map(|p|p.directory);
+        let cmd = match tool.command_in(&cwd, project.as_deref().unwrap_or(&cwd)) {
+            Ok(cmd) => cmd,
+            Err(e) => return crate::launcher::error(&e),
         };
         if tool.new_session {
             let Some(id) = self.spawn_tab(group, tool.name, true, &cwd, 0, false) else {
@@ -1504,15 +1537,15 @@ impl AppController {
             self.save();
             self.sidebar.show_new_session();
         } else {
-            let Some(id) = active else { return };
+            let Some(id) = active else { return crate::launcher::error("Select a session first."); };
             if self.model.borrow().tabs.iter().any(|t| t.id == id && t.state == SessionState::Ended) {
-                return crate::launcher::error("当前会话已结束，请先重启会话。");
+                return crate::launcher::error("Restart this session before launching a tool.");
             }
             if self.tab_has_foreground_job(id) {
-                return crate::launcher::error("当前会话有程序正在运行，请切换到空闲会话或选择新建会话。");
+                return crate::launcher::error("A program is running. Choose an idle session or start a new one.");
             }
         }
-        self.run_in_active(&cmd);
+        if tool.insert_only { self.send_active(cmd.as_bytes()); } else { self.run_in_active(&cmd); }
         self.focus_terminal();
     }
 
@@ -1531,6 +1564,9 @@ impl AppController {
                 Some((a, group, cwd))
             })
         };
+        if let Some((_,Some(gi),_)) = &anchor {
+            if let Some(p) = self.project_for(*gi) { self.project_tab(*gi,&p,""); return; }
+        }
         let (group, cwd) = match &anchor {
             Some((_, g, cwd)) => (*g, self.new_tab_cwd(cwd.clone())),
             None => (None, String::new()),
@@ -1552,6 +1588,10 @@ impl AppController {
     /// Inherits the active tab's cwd when there is one, otherwise the default shell directory.
     /// `spawn_tab` appends the new tab to the group's end.
     pub fn add_tab_in_group(&self, gi: usize) {
+        if let Some(project) = self.project_for(gi) {
+            self.project_tab(gi, &project, "");
+            return;
+        }
         if gi >= self.model.borrow().group_count() {
             return;
         }
@@ -1721,6 +1761,7 @@ impl AppController {
     /// Remove from the model and release a tab's PTY/view/reader (no persist, no reselect, no terminate).
     /// Returns whether the tab actually existed. If the removed tab is active, clear `active` and leave the caller to reselect.
     fn teardown_tab(&self, id: u64) -> bool {
+        if self.bench.split.get().is_some_and(|(a,b,_)| id == a || id == b) { self.unsplit(); }
         // First pull the TabData out of the model (we are now on a new runloop tick, out of on_readable).
         let removed = {
             let mut m = self.model.borrow_mut();
@@ -1735,15 +1776,9 @@ impl AppController {
             m.tabs.remove(idx)
         };
         // A dormant or ended tab has neither: closing it releases only the view.
-        if let Some(r) = &removed.reader {
-            view::cancel_reader(r);
-        }
-        unsafe {
-            removed.view.removeFromSuperview();
-            if removed.master_fd >= 0 {
-                libc::close(removed.master_fd);
-            }
-        }
+        unsafe { removed.view.removeFromSuperview() };
+        workbench::remove_archive(removed.archive);
+        rebalance_history(&self.model.borrow().tabs);
         drop(removed); // Retained<TermView> is released here, safely
         true
     }
@@ -1771,12 +1806,7 @@ impl AppController {
             };
             // Both are already absent on a dormant tab that failed to start — it never had a reader
             // and its fd is the placeholder -1, so neither is unconditionally safe to act on.
-            if let Some(r) = t.reader.take() {
-                view::cancel_reader(&r);
-            }
-            if t.master_fd >= 0 {
-                unsafe { libc::close(t.master_fd) };
-            }
+            drop(t.reader.take());
             t.master_fd = -1;
             t.shell_pid = -1; // tcgetpgrp(-1) fails, so has_foreground_job reports false
             t.state = SessionState::Ended;
@@ -1877,11 +1907,15 @@ impl AppController {
                     // has a live shell it can be typed into and no reader draining it, so it sits
                     // blank forever: the restart appears to do nothing at all.
                     t.view.restart(fd, cols, rows);
+                    if t.state == SessionState::Dormant { self.restore_output(t); }
+                    t.saved_seq.set(None);
+                    t.finished = false;
                     t.reader = Some(view::attach_reader(&t.view));
                     t.status = Status::Idle;
                     t.activity = false;
                     t.bell = false;
                     t.state = SessionState::Idle; // a fresh shell comes up at its prompt
+                    rebalance_history(&m.tabs);
                 }
                 None => {
                     unsafe { libc::close(fd) }; // tab closed meanwhile: don't leak the new pty
@@ -1910,6 +1944,7 @@ impl AppController {
         if self.tab_has_foreground_job(id) && !confirm(self.mtm, "Close this tab?", RUNNING_JOB_WARNING, "Close") {
             return;
         }
+        self.remember(id);
         self.close_tab_impl(id);
     }
 
@@ -1963,7 +1998,9 @@ impl AppController {
     fn close_tab_impl(&self, id: u64) {
         let was_active = self.model.borrow().active == Some(id);
         // The neighbor tab must be computed before teardown (at this point id is still in visual order).
-        let neighbor = if was_active { self.adjacent_tab(id) } else { None };
+        let neighbor = if was_active {
+            self.bench.split.get().map(|(a,b,_)| if id == a { b } else { a }).or_else(|| self.adjacent_tab(id))
+        } else { None };
         if !self.teardown_tab(id) {
             return;
         }
@@ -2144,12 +2181,7 @@ impl AppController {
         self.style.set(idx);
         theme::set(theme::by_index(idx));
         self.sync_window_chrome();
-        // Only the active tab is present; the other tabs will be redrawn with the new theme the next time they are switched to.
-        if let Some(a) = self.model.borrow().active {
-            if let Some(tab) = self.model.borrow().tabs.iter().find(|t| t.id == a) {
-                unsafe { tab.view.setNeedsDisplay(true) };
-            }
-        }
+        self.redraw_active();
         unsafe { self.header.setNeedsDisplay(true) }; // header bg + title track the terminal color
         unsafe { self.placeholder.setNeedsDisplay(true) }; // empty-state colors track the theme too
         self.refresh_sidebar();
@@ -2210,6 +2242,10 @@ impl AppController {
     /// sidebar once a second forever, which is worse for the battery than the wrong status dot this
     /// exists to fix.
     fn sample_states(&self) {
+        let pool = view::history_pool();
+        if self.history_pool.replace(pool) != pool {
+            rebalance_history(&self.model.borrow().tabs);
+        }
         let changed = {
             let mut m = self.model.borrow_mut();
             let active = m.active.filter(|_| self.window.isKeyWindow());
@@ -2267,6 +2303,11 @@ impl AppController {
                 } else {
                     SessionState::Idle
                 };
+                if t.state == SessionState::Running && now == SessionState::Idle && background {
+                    t.finished = true;
+                    t.activity = true;
+                }
+                if now == SessionState::Running { t.finished = false; }
                 if t.state != now {
                     t.state = now;
                     changed = true;
@@ -2295,8 +2336,9 @@ impl AppController {
                 }
             }
             changed
-        }; // the model borrow ends here — refresh_sidebar borrows it again, and under
-           // `panic = "abort"` a RefCell clash is the whole process, not one bad tab.
+        };
+        self.refresh_activity();
+        self.checkpoint(false);
         if let Some(dialog) = self.settings_dialog.borrow().as_ref() {
             dialog.refresh_session_counts();
         }
@@ -2320,9 +2362,7 @@ impl AppController {
                 *self.blink_timer.borrow_mut() = Some(view::attach_timer(BLINK_MS, ctx, tick));
             }
             (false, true) => {
-                if let Some(t) = self.blink_timer.borrow_mut().take() {
-                    view::cancel_timer(&t);
-                }
+                self.blink_timer.borrow_mut().take();
             }
             _ => {}
         }
@@ -2375,10 +2415,10 @@ impl AppController {
         self.save();
     }
 
-    /// Redraw the active tab (the only one mounted; the rest repaint when switched to).
+    /// In split mode both terminals are mounted.
     fn redraw_active(&self) {
         let m = self.model.borrow();
-        if let Some(tab) = m.active.and_then(|a| m.tabs.iter().find(|t| t.id == a)) {
+        for tab in m.tabs.iter().filter(|t| m.active == Some(t.id) || self.bench.split.get().is_some_and(|(a,b,_)| t.id==a || t.id==b)) {
             unsafe { tab.view.setNeedsDisplay(true) };
         }
     }
@@ -2420,6 +2460,10 @@ impl AppController {
         let m = self.model.borrow();
         for tab in &m.tabs {
             if tab.state == SessionState::Dormant { continue; }
+            if self.bench.split.get().is_some_and(|(a,b,_)| tab.id == a || tab.id == b) {
+                tab.view.resize_to_frame();
+                continue;
+            }
             tab.view.resize_grid(cols, rows);
             let ws = libc::winsize { ws_row: rows as u16, ws_col: cols as u16, ws_xpixel: 0, ws_ypixel: 0 };
             unsafe { libc::ioctl(tab.master_fd, libc::TIOCSWINSZ, &ws) };
@@ -2720,6 +2764,7 @@ impl AppController {
 
     /// Persist once on app exit (save a snapshot of each tab's current content). See the app delegate in main.
     pub fn persist(&self) {
+        self.checkpoint(true);
         self.save();
     }
 
@@ -2731,6 +2776,7 @@ impl AppController {
         // replace it again.
         let tab_state = |id: &u64| {
             m.tabs.iter().find(|t| t.id == *id).map(|t| config::TabState {
+                archive: t.archive,
                 title: t.display_title(),
                 cwd: t.cwd(),
                 dot: t.dot,
@@ -2753,7 +2799,7 @@ impl AppController {
                 }
                 Node::Group(g) => {
                     let tabs = g.tabs.iter().filter_map(tab_state).collect();
-                    items.push(config::Item::Group((g.name.clone(), g.collapsed, tabs)));
+                    items.push(config::Item::Group((g.name.clone(), g.collapsed, tabs, g.project)));
                 }
             }
         }
@@ -2799,6 +2845,25 @@ const RUNNING_JOB_WARNING: &str = "A process is still running in this terminal. 
 
 /// A Close/Cancel-style confirmation alert. `affirmative` labels the destructive button (shown
 /// first); returns true only if the user picked it.
+fn history_budget(count: usize) -> usize {
+    tabt_core::HISTORY_BYTES.min(view::history_pool() / count.max(4))
+}
+
+fn rebalance_history(tabs: &[Tab]) {
+    for t in tabs {
+        t.view.set_history_budget(history_budget(tabs.len()));
+    }
+}
+
+pub(crate) fn confirm_paste(mtm: MainThreadMarker) -> bool {
+    confirm(
+        mtm,
+        "Paste multiple lines?",
+        "This terminal may execute pasted lines immediately.",
+        "Paste",
+    )
+}
+
 fn confirm(mtm: MainThreadMarker, title: &str, info: &str, affirmative: &str) -> bool {
     let alert = unsafe { NSAlert::new(mtm) };
     unsafe {
@@ -2851,6 +2916,7 @@ mod tests {
             .iter()
             .map(|s| match s.strip_prefix("G:") {
                 Some(tabs) => Node::Group(Group {
+                    project: 0,
                     name: s.to_string(),
                     collapsed: false,
                     tabs: tabs.split(',').filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect(),

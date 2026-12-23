@@ -232,7 +232,7 @@ enum Press {
     TabMenu(u64),     // "⋯" at the right of a tab row; click to pop up the tab menu
     TabDot(u64),      // the session icon at the left of a tab row; click to pick its color
     LoadMore,
-    TabsLabel,        // the "Sessions" label above the whole list (non-interactive)
+    TabsLabel,        // session summary and activity center
     StyleMenu,        // bottom style row; click to pop up the color scheme menu
 }
 
@@ -243,8 +243,8 @@ impl Press {
 }
 
 const ACTION_ROWS: [(Press, &str); 2] = [
-    (Press::NewTab, "新建会话"),
-    (Press::NewGroup, "新建分组"),
+    (Press::NewTab, "New Session"),
+    (Press::NewGroup, "New Group"),
 ];
 
 /// One top-level item's vertical span in the drawn list: the item itself, its first row's top and
@@ -499,6 +499,11 @@ declare_class!(
             if let Some(ctrl) = self.controller() {
                 ctrl.add_tab_in_group(gi);
             }
+        }
+
+        #[method(groupProject:)]
+        fn group_project(&self, item: &NSMenuItem) {
+            if let Some(ctrl) = self.controller() { ctrl.group_project(unsafe { item.tag() } as usize); }
         }
 
         #[method(groupRename:)]
@@ -776,14 +781,32 @@ impl SidebarView {
         // and loose sessions sharing one ordered list, this is the title of the whole list rather
         // than the header of one half of it — and it stays the anchor a drop can aim at when the
         // list is empty.
-        rows.push(Row { top: y - scroll, h: SECTION_H, indent: PAD, label: "会话".to_string(), kind: Press::TabsLabel, selected: false, collapsed: false, dot: 0, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
+        rows.push(Row { top: y - scroll, h: SECTION_H, indent: PAD, label: "Sessions".to_string(), kind: Press::TabsLabel, selected: false, collapsed: false, dot: 0, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
         y += SECTION_H;
 
         let start = rows.len();
         Self::append_sessions(&mut rows, snap, query, y - scroll, page);
-        if !query.is_empty() {
+        if query.is_empty() {
+            let mut running = 0;
+            let mut pending = 0;
+            for t in snap.items.iter().flat_map(|item| match item {
+                ItemSnap::Tab(t) => std::slice::from_ref(t),
+                ItemSnap::Group(g) => g.tabs.as_slice(),
+            }) {
+                if t.bell || t.state.attention() || t.activity { pending += 1; }
+                if t.state == Status::Running { running += 1; }
+            }
+            let header = &mut rows[start - 1];
+            header.bell = pending > 0;
+            header.label = match (running,pending) {
+                (0,0) => "Sessions".into(),
+                (r,0) => format!("Sessions · {r} running"),
+                (0,p) => format!("Sessions · {p} unread"),
+                (r,p) => format!("{r} running · {p} unread"),
+            };
+        } else {
             let count = rows[start..].iter().filter(|r| matches!(r.kind, Press::Tab(..))).count();
-            rows[start - 1].label = if count == 0 { "未找到匹配的会话".into() } else { format!("搜索结果  {count}") };
+            rows[start - 1].label = if count == 0 { "No matches".into() } else { format!("Results  {count}") };
         }
         rows
     }
@@ -836,7 +859,7 @@ impl SidebarView {
         }
         if page.is_some() {
             rows.push(Row {
-                top: y, h: ROW_H, indent: 0.0, label: "加载更多".into(),
+                top: y, h: ROW_H, indent: 0.0, label: "Load more".into(),
                 kind: Press::LoadMore, selected: false, collapsed: false, dot: 0,
                 locked: false, state: Status::Idle, activity: false, bell: false, count: 0,
             });
@@ -855,7 +878,7 @@ impl SidebarView {
             top: y,
             h: FROW_H,
             indent: PAD,
-            label: "设置".to_string(),
+            label: "Settings".to_string(),
             kind: Press::StyleMenu,
             selected: false,
             collapsed: false,
@@ -1053,7 +1076,10 @@ impl SidebarView {
         // Sentence case, not uppercase micro-caps: macOS 13+ sidebar sections read "Favorites",
         // not "FAVORITES".
         if let Press::TabsLabel = row.kind {
-            draw_truncated(&row.label, rect(row.indent, vmid(13.0), (w - 2.0 * PAD).max(0.0), 15.0), &self.ivars().font_section, text_placeholder());
+            let fg = if hovered { text_secondary() } else { text_placeholder() };
+            draw_truncated(&row.label, rect(row.indent, vmid(13.0), (w - 2.0 * PAD - 24.0).max(0.0), 15.0), &self.ivars().font_section, fg);
+            draw_symbol(if row.bell { "bell.fill" } else { "bell" },
+                rect(w-28.0,vmid(12.0),16.0,12.0), if row.bell { accent() } else { fg });
             return;
         }
 
@@ -1655,6 +1681,7 @@ impl SidebarView {
                     let limit = &self.ivars().session_limit;
                     limit.set(limit.get().saturating_add(PAGE_SIZE));
                 }
+                Press::TabsLabel => ctrl.activity_center(),
                 Press::NewTab => ctrl.add_tab_default(),
                 Press::NewGroup => ctrl.add_group_default(),
                 Press::Tab(id, _) => {
@@ -1736,7 +1763,7 @@ impl SidebarView {
         draw_symbol("magnifyingglass", rect(HPAD + 9.0, row.top + (row.h - 13.0) / 2.0, 13.0, 13.0), text_placeholder());
         let text_x = HPAD + 27.0;
         let (text, color) = if query.is_empty() {
-            ("搜索名称或目录".to_string(), text_placeholder())
+            ("Name or directory".to_string(), text_placeholder())
         } else {
             (query.to_string(), text_primary())
         };
@@ -1893,7 +1920,8 @@ impl SidebarView {
         let mtm = MainThreadMarker::new().expect("main thread");
         let collapsed = self.controller().map(|c| c.group_collapsed(gi)).unwrap_or(false);
         let menu = NSMenu::new(mtm);
-        menu.addItem(&self.menu_item("New Terminal", sel!(groupNewTab:), gi as isize));
+        menu.addItem(&self.menu_item("New Session", sel!(groupNewTab:), gi as isize));
+        menu.addItem(&self.menu_item("Project Workspaces…", sel!(groupProject:), gi as isize));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&self.menu_item("Rename", sel!(groupRename:), gi as isize));
         let toggle = if collapsed { "Expand" } else { "Collapse" };
@@ -1924,7 +1952,7 @@ impl SidebarView {
         // auto-enable would re-enable it since the item has a valid target/action).
         unsafe { menu.setAutoenablesItems(false) };
         menu.addItem(&self.menu_item("Rename", sel!(tabRename:), id as isize));
-        menu.addItem(&self.menu_item("Reveal in Finder", sel!(tabRevealInFinder:), id as isize));
+        menu.addItem(&self.menu_item("Show in Finder", sel!(tabRevealInFinder:), id as isize));
         let sep = NSMenuItem::separatorItem(mtm);
         menu.addItem(&sep);
         menu.addItem(&self.menu_item(if locked { "Unlock" } else { "Lock" }, sel!(tabToggleLock:), id as isize));
@@ -1994,9 +2022,7 @@ impl SidebarView {
         self.ivars().reveal.set(next);
         unsafe { self.setNeedsDisplay(true) };
         if next == target {
-            if let Some(t) = self.ivars().anim.borrow_mut().take() {
-                view::cancel_timer(&t);
-            }
+            self.ivars().anim.borrow_mut().take();
         }
     }
 

@@ -145,6 +145,10 @@ declare_class!(
             };
             self.with(|c| c.navigate(action));
         }
+        #[method(workbench:)]
+        fn workbench(&self, sender: &NSMenuItem) {
+            self.with(|c| c.workbench(unsafe { sender.tag() } as usize));
+        }
         #[method(lastSession:)]
         fn last_session(&self, _s: Option<&AnyObject>) {
             self.with(|c| c.select_recent_tab());
@@ -473,5 +477,12 @@ pub fn build_menu(mtm: MainThreadMarker, app: &NSApplication, target: &MenuTarge
     add(mtm, &view, "Decrease Font Size", Some(sel!(decreaseFontSize:)), Some(target), "-", false);
     add(mtm, &view, "Actual Size", Some(sel!(resetFontSize:)), Some(target), "0", false); // ⌘0
 
+    let bench = submenu(mtm, &menubar, "Workbench", target);
+    for (i, &(title,key,shift,_,_)) in crate::app::workbench::ACTIONS.iter().take(15).enumerate() {
+        if matches!(i, 1 | 5 | 9 | 11 | 12) { bench.addItem(&NSMenuItem::separatorItem(mtm)); }
+        let mods = shift.then_some(cmd | NSEventModifierFlags::NSEventModifierFlagShift);
+        let item = add_mods(mtm, &bench, title, Some(sel!(workbench:)), Some(target), key, mods);
+        unsafe { item.setTag(i as isize) };
+    }
     app.setMainMenu(Some(&menubar));
 }

@@ -33,10 +33,12 @@ self-drawn sidebar, and a dependency-free VT/ANSI core. macOS 12 or later.
   Click a tool to toggle it. Checked tools appear in the toolbar. Drag icons within their group
   to reorder them or drag an icon off the preview to remove it. Changes are saved immediately.
   Undo (⌘Z) and Redo (⇧⌘Z) also cover Restore Defaults.
-- **Custom launchers** — in **Settings → Toolbar**, click **＋ 新建工具** or right-click a
+- **Custom launchers** — in **Settings → Toolbar**, click **+ New Tool** or right-click a
   launcher such as Codex to create a variant. Pick an icon, choose an executable, and set
-  arguments, environment variables, an optional absolute working directory, and whether to
-  open a new session (the default). Right-click a custom launcher to edit, duplicate, or
+  arguments, environment variables and an optional absolute working directory. Open a new
+  session (default), run in the current one or insert the command for review (Insert Only).
+  Use `${cwd}` and `${project}` in arguments and environment values for the current
+  directory and project root. Right-click a custom launcher to edit, duplicate, or
   delete it. Restore Defaults hides custom launchers and keeps their definitions.
   - Enter arguments like `--profile review` and variables like `MODE=dev PROJECT="My App"`.
     Quotes group words. Shell substitutions and pipes are treated as literal arguments.
@@ -53,6 +55,48 @@ self-drawn sidebar, and a dependency-free VT/ANSI core. macOS 12 or later.
   A restored session's shell starts the first time you open that tab, so a twenty-tab layout costs
   one shell at launch rather than twenty.
 
+## Workbench
+
+| Shortcut | Action |
+| --- | --- |
+| ⇧⌘K | Search actions, sessions, tools, projects and SSH hosts. Use ↑/↓ and Return to choose. |
+| ⇧⌘J | Review session activity, jump to a session or mark updates as read. |
+| ⇧⌘P | Create or open a project workspace. |
+| ⇧⌘F | Search the current terminal's output and jump to a matching line. ⌘F filters the sidebar. |
+| ⇧⌘T | Reopen a closed tab. The last ten are held in memory until you quit. |
+| ⌘D / ⇧⌘D | Split left/right or top/bottom with a new or existing session. Drag the divider to resize. |
+| ⇧⌘] | Switch focus between panes. Choose Exit Split View to return to one pane and keep both tabs. |
+
+**Projects.** Choose a directory or right-click a sidebar group and choose Project Workspaces.
+Set variables such as `MODE=dev` and up to 12 startup commands, for example
+`npm run dev; npm test; @Review`. Each command starts in its own tab. Quotes group arguments
+and protect embedded semicolons. `@Review` refers to a custom launcher named Review.
+Opening a project with existing tabs selects one. The project menu also lets you run
+individual commands or start the full set again.
+
+**History and alerts.** In History and Notifications, enable local history or background notifications
+independently. Both default to off. The Dock badge and activity list work without notifications.
+History saves up to 2,000 rows (512 KiB) per open tab, skipping alternate screens.
+TabT staggers saves across tabs about every 15 seconds and saves on quit. It encrypts
+output with a macOS Keychain key, including legacy plain-text archives on first use.
+Keep access to that key to restore output. At startup, TabT removes orphaned encrypted
+archives and those unchanged for 30 days. Turning history off clears saved history for
+this layout and stops recently closed tabs from retaining terminal output.
+Reopened tabs start fresh shells. To keep a process running across app restarts, install
+`tmux`, choose Persistent Session (tmux), and enter a name. Detach with Ctrl+B followed by D.
+Enter the same name to reattach.
+
+**SSH.** Choose SSH Connections to save a host or SSH config alias with an optional username,
+port and absolute identity file path. The system SSH client handles authentication
+and host verification. TabT does not store SSH passwords.
+
+**Transfer settings.** Export Settings and Import Settings transfer appearance preferences, toolbar
+layout, custom tools, projects and SSH profiles as JSON. Sync Settings manually pushes or pulls
+`TabT.json` in a folder you already sync, such as iCloud Drive. Import replaces preferences
+and saves the previous configuration in `~/.tabt/backup-*.json`. Review files before importing.
+Commands, environment values and host details are plain text. Keep secrets out of these fields.
+Open sessions, terminal history and private key contents stay local. Check paths on each Mac.
+
 ## Install
 
 Download `TabT-<version>.dmg` from the [latest release](https://github.com/hex2null/TabT/releases/latest)
@@ -61,6 +105,10 @@ and drag TabT to Applications.
 The image is **not** notarized, so Gatekeeper refuses it on first launch: right-click the app and
 choose *Open* (or `xattr -dr com.apple.quarantine /Applications/TabT.app`) once. Building it
 yourself avoids that.
+
+## Contributing
+
+See [Repository Guidelines](AGENTS.md) for project structure, tests and pull request guidance.
 
 ## Build & run
 
@@ -82,6 +130,13 @@ over the other window’s toolbar. **Workspace 1** and **Workspace 2** span the 
 Each workspace keeps its own sidebar, live shells and open documents. Click the overlapping
 rectangles to separate the windows. Grouping lasts until you separate them or close a window.
 
+**Terminal limits.** Scrollback keeps up to the configured line count and 64 MiB per tab,
+sharing 512 MiB across tabs. macOS memory pressure can reduce these limits. They apply
+to scrollback data only. Paste rejects embedded control characters except tabs and line
+breaks. When bracketed paste is unavailable, line breaks require confirmation. Input
+that exceeds the 4 MiB pending queue is rejected with a beep.
+
+Use the same TabT version in both windows and let pending input finish before moving tabs.
 To move a terminal or Markdown tab, drag its sidebar row onto another TabT window’s
 sidebar. Drop a terminal on a group to add it there. In a grouped window, drop the row
 on the other workspace’s tab above the sidebar. The running shell and scrollback move

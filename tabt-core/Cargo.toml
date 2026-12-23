@@ -4,7 +4,7 @@ version = "0.7.0"
 edition = "2021"
 license = "MIT"
 
-# 刻意保持零依赖:这一层是纯逻辑,任何平台都能 cargo test
+# Keep this crate dependency-free so cargo test works on every platform.
 [features]
 transfer = ["dep:serde"]
 

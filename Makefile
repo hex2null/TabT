@@ -1,14 +1,4 @@
-# 用法:
-#   make            # 编译 + 打包开发版 "dist/TabT Dev.app" + 签名
-#   make run        # 打包并启动开发版
-#   make release    # 打包正式版 dist/TabT.app(名称 / bundle id / 配置目录都用发布身份)
-#   make dmg        # 用正式版构建安装镜像 dist/TabT-<version>.dmg
-#   make cert       # 一次性创建本地稳定签名身份(见下方 CERT_NAME),让 TCC 授权跨重新编译保留
-#   make echo       # 跑第 1 步的 PTY 回声环(在当前终端里)
-#   make test       # tabt-core 单元测试 + tabt-app 的少量测试
-#   make bloat      # 体积审计(需要 cargo install cargo-bloat)
-#   make clean
-
+# Run make to bundle TabT Dev or make run to launch it. See AGENTS.md for other targets.
 # ---- Product identity ------------------------------------------------------------------
 # The shipped app is "TabT"; the default build here is the *development* one, which uses a
 # different app name, bundle id, executable name and config directory so it can be installed

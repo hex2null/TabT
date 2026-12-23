@@ -1,54 +1,35 @@
 ---
 name: release
-description: Release a new version of TabT to GitHub. Handles version bumping, git operations, and GitHub release creation with changelog.
+description: Preview release notes or publish a committed TabT version to GitHub.
 ---
 
-# Releasing TabT
+# TabT releases
 
-This skill streamlines the release process for TabT. It automates:
+Run from the repository root. For a local installer, use `make dmg` and open
+`dist/TabT-<version>.dmg`. This leaves Git history and remote releases unchanged.
 
-1. **Version detection** — reads current version from `Cargo.toml` and `Info.plist.in`
-2. **Git operations** — commits, creates tag, pushes to origin
-3. **GitHub release** — creates release with auto-generated changelog from commits
+## Prepare a release
 
-## Usage
+1. Check the version in `tabt-app/Cargo.toml`, `Cargo.lock` and `bundle/Info.plist.in`.
+   Update them together when a version bump is requested.
+2. Run `make test`, exercise the development bundle and review `git status`.
+3. Review the changes and commit before publishing. The release driver requires a clean tree.
+4. With Node.js installed, preview the commits and generated notes.
 
-```bash
-# Create a release with auto-generated changelog
-node .claude/skills/release/driver.mjs create [--version VERSION] [--notes NOTES]
-
-# Show what would be released
+```sh
 node .claude/skills/release/driver.mjs preview
-
-# Create release with custom notes
-node .claude/skills/release/driver.mjs create --notes "Custom release notes here"
 ```
 
-## How it works
+## Publish to GitHub
 
-1. **Detection**: Reads version from `tabt-app/Cargo.toml`
-2. **Staging**: Commits any outstanding changes with a release message
-3. **Tagging**: Creates `v{VERSION}` tag and pushes to origin
-4. **Release**: Creates GitHub release with:
-   - Title: `v{VERSION}`
-   - Changelog: Auto-generated from commits since last tag
-   - Two-part notes: summary (what changed) + technical details
+Only publish with explicit authorization. Confirm the target commit, origin remote,
+GitHub CLI authentication and unused version tag. The following command creates
+a local tag, pushes the tag to origin and creates a GitHub release.
 
-## Prerequisites
+```sh
+node .claude/skills/release/driver.mjs create
+```
 
-- Git repository with remote origin
-- GitHub CLI (`gh`) configured with authentication
-- Uncommitted changes staged for release (or will prompt to include)
-
-## What gets included
-
-- **What's new**: Feature summary from commit messages
-- **Technical**: Implementation details and affected areas
-- **Git reference**: Commit hashes for traceability
-
-## Files involved
-
-- `tabt-app/Cargo.toml` — reads version string
-- `bundle/Info.plist.in` — should match version
-- `.git/` — commit history for changelog generation
-- `CHANGELOG.md` (if it exists) — referenced for historical context
+The driver reads the app crate version. It leaves the branch, version files and DMG
+assets untouched. Verify the remote release and any requested asset uploads separately.
+If publication fails, check local and remote tags before retrying.

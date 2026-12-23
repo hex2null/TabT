@@ -14,39 +14,52 @@ pub struct Tool {
     pub key: String,
     pub name: String,
     pub icon: String,
-    program: String,
-    args: String,
-    env: String,
-    cwd: String,
+    pub(crate) program: String,
+    pub(crate) args: String,
+    pub(crate) env: String,
+    pub(crate) cwd: String,
     pub new_session: bool,
+    pub insert_only: bool,
 }
 
 fn path() -> std::path::PathBuf {
     crate::config::dir().join("tools.json")
 }
 
-fn load() -> Result<Vec<Tool>, String> {
+pub fn on_disk() -> Result<Vec<Tool>, String> {
     let data = match fs::read(path()) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e.to_string()),
     };
     let tools: Vec<Tool> = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    validate(&tools)?;
+    Ok(tools)
+}
+
+pub fn validate(tools: &[Tool]) -> Result<(), String> {
     let mut keys = std::collections::HashSet::new();
-    for t in &tools {
+    for t in tools {
         if !t.key.starts_with("tool-")
             || t.key[5..].parse::<u128>().is_err()
             || !keys.insert(&t.key)
         {
-            return Err("工具标识无效或重复".into());
+            return Err("Invalid or duplicate tool ID.".into());
         }
         t.command()?;
     }
-    Ok(tools)
+    Ok(())
+}
+
+pub fn replace(tools: Vec<Tool>) -> Result<(), String> {
+    validate(&tools)?;
+    save(&tools).map_err(|e| e.to_string())?;
+    TOOLS.with(|v| *v.borrow_mut() = Ok(tools));
+    Ok(())
 }
 
 thread_local! {
-    static TOOLS: RefCell<Result<Vec<Tool>, String>> = RefCell::new(load());
+    static TOOLS: RefCell<Result<Vec<Tool>, String>> = RefCell::new(on_disk());
 }
 
 pub fn all() -> Vec<Tool> {
@@ -86,14 +99,24 @@ fn save(tools: &[Tool]) -> std::io::Result<()> {
 
 impl Tool {
     pub fn command(&self) -> Result<String, String> {
+        self.command_in("${cwd}", "${project}")
+    }
+
+    pub fn command_in(&self, cwd: &str, project: &str) -> Result<String, String> {
+        if self.new_session && self.insert_only {
+            return Err("Conflicting launch modes.".into());
+        }
         if self.name.trim().is_empty() || self.name.chars().count() > 36 {
-            return Err("名称需为 1 到 36 个字符".into());
+            return Err("Enter a name with 1–36 characters.".into());
         }
         if self.program.trim().is_empty()
             || self.program.starts_with('-')
             || self.program.contains('=')
         {
-            return Err("请填写程序名或可执行文件路径，参数单独填写".into());
+            return Err(
+                "Enter a program name or executable path. Put arguments in the Arguments field."
+                    .into(),
+            );
         }
         if [
             &self.name,
@@ -106,7 +129,7 @@ impl Tool {
         .iter()
         .any(|s| s.chars().any(char::is_control))
         {
-            return Err("请使用单行文本，不能包含控制字符".into());
+            return Err("Use one line without control characters.".into());
         }
         if self.icon.is_empty()
             || !self
@@ -114,43 +137,50 @@ impl Tool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.')
         {
-            return Err("请选择图标".into());
+            return Err("Choose an icon.".into());
         }
         if !self.program.starts_with('/') && self.program.contains(' ') {
-            return Err("程序名不能包含参数，路径含空格时请使用绝对路径".into());
+            return Err(
+                "Enter arguments separately. Use an absolute path if it contains spaces.".into(),
+            );
         }
-        let vars = shlex::split(&self.env).ok_or("环境变量引号未闭合")?;
+        let vars = shlex::split(&self.env).ok_or("Unclosed quote in environment variables.")?;
         let mut names = std::collections::HashSet::new();
         for var in &vars {
             let (name, _) = var
                 .split_once('=')
-                .ok_or("请按 KEY=value 格式设置环境变量")?;
+                .ok_or("Enter environment variables as KEY=value.")?;
             if name.is_empty()
                 || name.starts_with(|c: char| c.is_ascii_digit())
                 || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
                 || !names.insert(name)
             {
-                return Err(format!("环境变量名无效或重复：{name}"));
+                return Err(format!("Invalid or duplicate variable name “{name}”."));
             }
         }
-        let args = shlex::split(&self.args).ok_or("启动参数引号未闭合")?;
-        let mut words = vars;
+        let args = shlex::split(&self.args).ok_or("Unclosed quote in arguments.")?;
+        // Expand after tokenizing so a directory with spaces is still one argument.
+        let expand = |word: String| word.replace("${cwd}", cwd).replace("${project}", project);
+        let mut words: Vec<_> = vars.into_iter().map(expand).collect();
         words.push(self.program.clone());
-        words.extend(args);
-        let quoted =
-            shlex::try_join(words.iter().map(String::as_str)).map_err(|_| "参数格式无效")?;
+        words.extend(args.into_iter().map(expand));
+        if words.iter().any(|s| s.chars().any(char::is_control)) {
+            return Err("The directory contains control characters.".into());
+        }
+        let quoted = shlex::try_join(words.iter().map(String::as_str))
+            .map_err(|_| "Invalid argument format.")?;
         let cmd = format!("/usr/bin/env {quoted}");
         let cmd = if self.cwd.is_empty() {
             cmd
         } else {
             if !self.cwd.starts_with('/') {
-                return Err("工作目录请填写绝对路径".into());
+                return Err("Enter an absolute working directory.".into());
             }
-            let dir = shlex::try_quote(&self.cwd).map_err(|_| "目录格式无效")?;
+            let dir = shlex::try_quote(&self.cwd).map_err(|_| "Invalid directory format.")?;
             format!("(cd {dir} && {cmd})")
         };
         if cmd.len() > 960 {
-            return Err("启动命令过长，请缩短参数或改用脚本".into());
+            return Err("The command is too long. Shorten the arguments or use a script.".into());
         }
         Ok(cmd)
     }
@@ -171,13 +201,13 @@ pub fn error(message: &str) {
 pub fn edit(key: &str) -> Option<(String, bool)> {
     let mut tools = TOOLS
         .with(|v| v.borrow().clone())
-        .map_err(|e| error(&format!("无法读取 tools.json：{e}")))
+        .map_err(|e| error(&format!("Could not read tools.json. {e}")))
         .ok()?;
     let mut tool = get(key).unwrap_or_else(|| {
         let template = crate::toolbar::entry(key);
         Tool {
             name: template
-                .map(|e| format!("{} 副本", e.label))
+                .map(|e| format!("{} Copy", e.label))
                 .unwrap_or_default(),
             icon: template.map(|e| e.symbol).unwrap_or("terminal").into(),
             program: if key == "cursor" { "cursor-agent" } else { key }.into(),
@@ -196,7 +226,7 @@ pub fn edit(key: &str) -> Option<(String, bool)> {
         let result = unsafe { serde_json::from_slice::<Tool>(CStr::from_ptr(raw).to_bytes()) };
         unsafe { libc::free(raw.cast()) };
         tool = result
-            .map_err(|e| error(&format!("无法读取工具设置：{e}")))
+            .map_err(|e| error(&format!("Could not read launcher settings. {e}")))
             .ok()?;
         let delete = tool.key == "delete";
         let added = tool.key.is_empty();
@@ -219,12 +249,12 @@ pub fn edit(key: &str) -> Option<(String, bool)> {
             }
         }
         // Another window may have changed the shared catalog while this form was open.
-        if !TOOLS.with(|v| *v.borrow() == load()) {
-            error("工具配置已在其他窗口修改，请重新打开应用后再编辑。");
+        if !TOOLS.with(|v| *v.borrow() == on_disk()) {
+            error("Another window changed the launchers. Reopen the app before editing.");
             return None;
         }
         save(&tools)
-            .map_err(|e| error(&format!("无法保存工具：{e}")))
+            .map_err(|e| error(&format!("Could not save the launcher. {e}")))
             .ok()?;
         TOOLS.with(|v| *v.borrow_mut() = Ok(tools));
         return Some((tool.key, added));
