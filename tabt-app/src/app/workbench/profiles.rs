@@ -487,7 +487,6 @@ impl AppController {
             config::sanitize_label(name),
             !name.is_empty(),
             dir,
-            0,
             false,
         ) else {
             return self.alert_spawn_failed();

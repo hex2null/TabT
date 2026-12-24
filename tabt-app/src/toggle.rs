@@ -15,11 +15,11 @@ use std::cell::Cell;
 
 use objc2::rc::Retained;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
-use objc2_app_kit::{NSEvent, NSView};
+use objc2_app_kit::{NSEvent, NSTrackingArea, NSTrackingAreaOptions, NSView};
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSRect, NSString};
 
 use crate::app::AppController;
-use crate::theme;
+use crate::sidebar::action_color;
 use crate::view::{draw_symbol, rect};
 
 /// Glyph box. The button's own frame is wider (see `relayout`), so the two sit as an icon row
@@ -54,6 +54,7 @@ impl StripAction {
 pub struct ToggleIvars {
     controller: Cell<*const AppController>,
     action: Cell<StripAction>,
+    hovered: Cell<bool>,
 }
 
 declare_class!(
@@ -82,6 +83,18 @@ declare_class!(
             self.render();
         }
 
+        #[method(mouseEntered:)]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(true);
+            unsafe { self.setNeedsDisplay(true) };
+        }
+
+        #[method(mouseExited:)]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(false);
+            unsafe { self.setNeedsDisplay(true) };
+        }
+
         #[method(mouseDown:)]
         fn mouse_down(&self, _event: &NSEvent) {
             let Some(c) = self.controller() else { return };
@@ -101,8 +114,22 @@ impl StripButton {
         let this = this.set_ivars(ToggleIvars {
             controller: Cell::new(std::ptr::null()),
             action: Cell::new(action),
+            hovered: Cell::new(false),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
+        let options = NSTrackingAreaOptions::NSTrackingMouseEnteredAndExited
+            | NSTrackingAreaOptions::NSTrackingActiveInKeyWindow
+            | NSTrackingAreaOptions::NSTrackingInVisibleRect;
+        unsafe {
+            let area = NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(),
+                this.bounds(),
+                options,
+                Some(&*this),
+                None,
+            );
+            this.addTrackingArea(&area);
+        }
         unsafe { this.setToolTip(Some(&NSString::from_str(action.tooltip()))) };
         this
     }
@@ -122,16 +149,11 @@ impl StripButton {
 
     fn render(&self) {
         let b = self.bounds();
-        // No background, blends into the title bar; system symbols, so both read as the same
-        // control the native apps put here. The tone is the theme's, dimmed by the same fraction
-        // the toolbar's own icons use — the two sets share a row whenever the sidebar is collapsed
-        // and back, so one fixed gray for one of them would show.
-        let t = theme::current();
         let s = 17.0;
         draw_symbol(
             self.ivars().action.get().symbol(),
             rect((b.size.width - s) / 2.0, (b.size.height - s) / 2.0, s, s),
-            theme::mix(t.fg, t.bg, crate::toolbar::ICON_DIM),
+            action_color(self.ivars().hovered.get()),
         );
     }
 }

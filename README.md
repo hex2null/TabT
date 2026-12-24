@@ -23,7 +23,7 @@ self-drawn sidebar, and a dependency-free VT/ANSI core. macOS 12 or later.
   Hover over a group and click + to open a session inside it. New groups start with their
   names selected. Double-click a name to rename it.
 - **Live session state** — each row's icon shows running / at a prompt / exited, and marks a
-  background tab that printed something unseen or rang the bell. Click an icon to color the row.
+  background tab that printed something unseen or rang the bell.
 - **Themes** — 12 built-in, six dark and six light; the whole UI derives from the active one. Plain
   data, not code: edit `~/.tabt/themes.conf` to change one or add your own.
 - **Settings** (⌘,) — *Theme* (a grid of live preview cards), *Appearance* (9 monospace fonts, size,
@@ -160,7 +160,7 @@ and Return to submit. Apps that enable focus reporting receive tab and window fo
 
 A green icon indicates work in progress. A yellow pause icon marks a pause or confirmation
 prompt, a red warning marks a reported error, and a dimmed cross marks an ended shell.
-Custom tab colors stay visible with a small status dot. Agent activity is estimated from
+Agent activity is estimated from
 terminal progress reports, title animation and common English prompts near the bottom of
 the screen. Remote sessions and wrappers may appear as regular foreground jobs.
 
@@ -182,8 +182,8 @@ sidebar order, including collapsed groups and documents. A search limits them to
 | ⇧⌘R | Reveal cwd in Finder | | ⌃↩ | Session context menu |
 | ⇧⌘S | Export session text | | ⌘` | Last session |
 
-Also: double-click the header to zoom the window, double-click a tab/group name to rename it, click
-a session's icon to set its color, or middle-click a tab to close it.
+Also: double-click the header to zoom the window, double-click a tab/group name to rename it,
+or middle-click a tab to close it.
 
 ## Development
 

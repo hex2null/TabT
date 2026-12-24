@@ -53,7 +53,6 @@ struct Session<G> {
     #[serde(deserialize_with = "metadata")]
     title: String,
     pinned: bool,
-    dot: u8,
     locked: bool,
     #[serde(deserialize_with = "metadata")]
     cwd: String,
@@ -123,7 +122,6 @@ impl AppController {
             let session = Session {
                 title: t.title.clone(),
                 pinned: t.pinned,
-                dot: t.dot,
                 locked: t.locked,
                 cwd: t.cwd(),
                 shell: t.shell.clone(),
@@ -168,7 +166,6 @@ impl AppController {
             data.title,
             data.pinned,
             &data.cwd,
-            data.dot,
             data.locked,
             session,
         );

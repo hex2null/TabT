@@ -44,7 +44,7 @@ impl AppController {
                         .unwrap_or_default(),
                 )
             };
-            let Some(id) = self.spawn_tab(group, String::new(), false, &cwd, 0, false) else {
+            let Some(id) = self.spawn_tab(group, String::new(), false, &cwd, false) else {
                 return self.alert_spawn_failed();
             };
             self.place_tab_after(group, id, a);

@@ -66,9 +66,6 @@ use std::sync::OnceLock;
 
 use crate::settings::{CursorShape, NewTabDir};
 
-/// Highest valid tab color index (must match sidebar::dot_colors: indices 0..=8).
-const MAX_DOT: u8 = 8;
-
 /// Persistent state of one tab, in both directions: what [`parse`] reads back and what the caller
 /// hands to [`save`]. One struct rather than the tuple this used to be — it is at five fields, and
 /// `auto` is a bool next to two others that a positional form makes easy to transpose.
@@ -76,7 +73,6 @@ pub struct TabState {
     pub archive: u128,
     pub title: String,
     pub cwd: String,
-    pub dot: u8,      // 0 = default/auto; 1..=8 = a named slot of the theme's palette (sidebar::dot_colors)
     pub locked: bool, // locked tabs are protected from being closed (⌘W / the tab menu's Close)
     /// Whether `title` was *derived* (from the shell's OSC title, or the directory) rather than
     /// chosen by the user with ⌘R — in which case the app is free to re-derive it and the stored
@@ -170,7 +166,7 @@ pub struct Layout {
 /// One top-level entry: a run of sessions belonging to no group, or a group.
 ///
 /// A `[tabs]` section is a **run** rather than one tab because that is exactly what the section is
-/// — `cwd`/`dot`/`lock`/`auto` attach to the nearest `tab =` above them, so the tabs of one section
+/// — `cwd`/`lock`/`auto` attach to the nearest `tab =` above them, so the tabs of one section
 /// have to stay in one list for [`read_tab_key`] to fill. Loose sessions and groups interleave, so
 /// there can be any number of `[tabs]` sections and their position among the `[group]` ones is
 /// what says where those sessions sit in the sidebar.
@@ -380,7 +376,7 @@ pub fn parse(text: &str) -> Layout {
                         "project" => g.3 = value.parse().unwrap_or(0),
                         "name" => g.0 = value.to_string(),
                         "collapsed" => g.1 = truthy(value),
-                        // tab / cwd / dot / lock belong to the nearest tab in this section.
+                        // tab / cwd / lock belong to the nearest tab in this section.
                         _ => read_tab_key(&mut g.2, key, value),
                     }
                 }
@@ -401,7 +397,7 @@ pub fn parse(text: &str) -> Layout {
     if total_tabs == 0 {
         // No title: the app derives one from where the shell lands. Naming it here would make a
         // first-launch tab look like the user had chosen that name, and it would then be kept.
-        items.push(Item::Tabs(vec![TabState { archive: 0, title: String::new(), cwd: String::new(), dot: 0, locked: false, auto: true }]));
+        items.push(Item::Tabs(vec![TabState { archive: 0, title: String::new(), cwd: String::new(), locked: false, auto: true }]));
     }
 
     Layout { settings: s, items }
@@ -411,18 +407,13 @@ pub fn parse(text: &str) -> Layout {
 /// the nearest one above them.
 fn read_tab_key(tabs: &mut Vec<TabState>, key: &str, value: &str) {
     match key {
-        "tab" => tabs.push(TabState { archive: 0, title: value.to_string(), cwd: String::new(), dot: 0, locked: false, auto: false }),
+        "tab" => tabs.push(TabState { archive: 0, title: value.to_string(), cwd: String::new(), locked: false, auto: false }),
         "archive" => {
             if let Some(t) = tabs.last_mut() { t.archive = value.parse().unwrap_or(0); }
         }
         "cwd" => {
             if let Some(t) = tabs.last_mut() {
                 t.cwd = value.to_string();
-            }
-        }
-        "dot" => {
-            if let (Some(t), Ok(n)) = (tabs.last_mut(), value.parse::<u8>()) {
-                t.dot = if n <= MAX_DOT { n } else { 0 }; // ignore out-of-range indices
             }
         }
         "lock" => {
@@ -525,7 +516,7 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// Render the config text: the counterpart of [`parse`], and the whole of the write side.
 fn render(s: &Settings, items: &[SavedItem]) -> String {
-    // For each tab, write one tab= line and optional cwd=/dot=/lock= lines.
+    // For each tab, write one tab= line and optional cwd=/lock= lines.
     let write_tabs = |out: &mut String, tabs: &[SavedTab]| {
         for t in tabs {
             // Both untrusted strings are sanitized on the way out as well as on the way in: this is
@@ -537,9 +528,6 @@ fn render(s: &Settings, items: &[SavedItem]) -> String {
             let cwd = sanitize_path(&t.cwd);
             if !cwd.is_empty() {
                 out.push_str(&format!("cwd = {}\n", cwd));
-            }
-            if t.dot != 0 {
-                out.push_str(&format!("dot = {}\n", t.dot));
             }
             if t.locked {
                 out.push_str("lock = true\n");
@@ -628,12 +616,12 @@ mod tests {
     }
 
     /// A pinned tab (the user named it); `auto_tab` is the derived-title counterpart.
-    fn tab(title: &str, cwd: &str, dot: u8, locked: bool) -> SavedTab {
-        TabState { archive: 0, title: title.to_string(), cwd: cwd.to_string(), dot, locked, auto: false }
+    fn tab(title: &str, cwd: &str, locked: bool) -> SavedTab {
+        TabState { archive: 0, title: title.to_string(), cwd: cwd.to_string(), locked, auto: false }
     }
 
     fn auto_tab(title: &str, cwd: &str) -> SavedTab {
-        TabState { archive: 0, title: title.to_string(), cwd: cwd.to_string(), dot: 0, locked: false, auto: true }
+        TabState { archive: 0, title: title.to_string(), cwd: cwd.to_string(), locked: false, auto: true }
     }
 
     /// Every session belonging to no group, in list order — each `[tabs]` run flattened, which is
@@ -732,7 +720,7 @@ mod tests {
     #[test]
     fn sanitized_title_round_trips_through_the_config() {
         let title = sanitize_label("deploy [prod] = go");
-        let text = render(&Settings::default(), &[Item::Tabs(vec![tab(&title, "/tmp", 0, false)])]);
+        let text = render(&Settings::default(), &[Item::Tabs(vec![tab(&title, "/tmp", false)])]);
         let back = parse(&text);
         assert_eq!(loose(&back)[0].title, title);
     }
@@ -746,8 +734,8 @@ mod tests {
         let text = render(
             &Settings::default(),
             &[Item::Tabs(vec![
-                tab("one", "/tmp/\nlock = true", 0, false),
-                tab("two", "/tmp/\n[group]\nname = x", 0, false),
+                tab("one", "/tmp/\nlock = true", false),
+                tab("two", "/tmp/\n[group]\nname = x", false),
             ])],
         );
         let back = parse(&text);
@@ -784,8 +772,8 @@ mod tests {
             opacity: 0.85,
         };
         let items = vec![
-            Item::Tabs(vec![tab("Loose", "/tmp", 3, true), auto_tab("~", "/Users/me")]),
-            Item::Group(("Work".to_string(), true, vec![tab("api", "/srv", 0, false), tab("web", "", 8, false)], 0)),
+            Item::Tabs(vec![tab("Loose", "/tmp", true), auto_tab("~", "/Users/me")]),
+            Item::Group(("Work".to_string(), true, vec![tab("api", "/srv", false), tab("web", "", false)], 0)),
         ];
 
         let back = parse(&render(&s, &items));
@@ -815,7 +803,6 @@ mod tests {
         assert_eq!(loose.len(), 2);
         assert_eq!(loose[0].title, "Loose");
         assert_eq!(loose[0].cwd, "/tmp");
-        assert_eq!(loose[0].dot, 3);
         assert!(loose[0].locked);
         assert!(!loose[0].auto); // pinned: the user named this one
         assert_eq!(loose[1].title, "~");
@@ -828,7 +815,6 @@ mod tests {
         assert!(collapsed);
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs[1].title, "web");
-        assert_eq!(tabs[1].dot, 8);
     }
 
     /// A config from a newer version (unknown key, unknown section) must still load, and a
@@ -850,7 +836,8 @@ style = Should Be Ignored
 
 [tabs]
 tab = One
-dot = 99
+dot = 3
+lock = true
 ";
         let l = parse(text);
         assert_eq!(l.settings.style, "Nord", "a known key still applies");
@@ -860,7 +847,8 @@ dot = 99
         assert_eq!(l.settings.opacity, 1.0);
         assert_eq!(loose(&l).len(), 1);
         assert_eq!(loose(&l)[0].title, "One");
-        assert_eq!(loose(&l)[0].dot, 0, "an out-of-range dot index falls back to the default");
+        assert!(loose(&l)[0].locked);
+        assert!(!render(&l.settings, &l.items).contains("dot ="));
     }
 
     /// An empty file must still yield a terminal to show.
@@ -889,11 +877,11 @@ dot = 99
     #[test]
     fn interleaved_order_round_trips() {
         let items = vec![
-            Item::Tabs(vec![tab("top", "/tmp", 0, false)]),
-            Item::Group(("Work".to_string(), false, vec![tab("api", "/srv", 0, false)], 0)),
-            Item::Tabs(vec![tab("middle", "/tmp", 0, false)]),
+            Item::Tabs(vec![tab("top", "/tmp", false)]),
+            Item::Group(("Work".to_string(), false, vec![tab("api", "/srv", false)], 0)),
+            Item::Tabs(vec![tab("middle", "/tmp", false)]),
             Item::Group(("Scratch".to_string(), true, vec![], 0)),
-            Item::Tabs(vec![tab("bottom", "/tmp", 0, false)]),
+            Item::Tabs(vec![tab("bottom", "/tmp", false)]),
         ];
         let back = parse(&render(&Settings::default(), &items));
         assert_eq!(shape(&back), vec!["top", "{Work}", "middle", "{Scratch}", "bottom"]);

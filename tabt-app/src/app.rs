@@ -108,7 +108,6 @@ struct Tab {
     agent: Option<Agent>,
     status: Status,
     progress: Option<(libc::pid_t, tabt_core::Progress)>,
-    dot: u8,      // tab color index (0 = default/auto; 1..=8 = a slot of the theme's palette, see sidebar::dot_colors)
     locked: bool, // locked tabs are protected from being closed by the user (⌘W / the tab menu)
     view: Retained<TermView>,
     master_fd: RawFd,
@@ -447,7 +446,6 @@ pub enum DropAt {
 pub struct TabSnap {
     pub id: u64,
     pub title: String,
-    pub dot: u8,      // status-dot color index (0 = default/auto)
     pub locked: bool, // protected from user-initiated close
     pub state: Status,
     pub activity: bool, // unseen output
@@ -1193,10 +1191,10 @@ impl AppController {
     /// (for session restore, may be empty). When `group` is None it joins the top level. Registered into the model.
     /// Returns `None` if the PTY/process itself couldn't be spawned (e.g. out of file
     /// descriptors) — the caller must skip creating this one tab without disturbing any others.
-    fn spawn_tab(&self, group: Option<usize>, title: String, pinned: bool, cwd: &str, dot: u8, locked: bool) -> Option<u64> {
+    fn spawn_tab(&self, group: Option<usize>, title: String, pinned: bool, cwd: &str, locked: bool) -> Option<u64> {
         let (cols, rows) = self.dims();
         let session = pty::spawn(cols as u16, rows as u16, cwd)?;
-        Some(self.new_tab(group, title, pinned, cwd, dot, locked, Some(session)))
+        Some(self.new_tab(group, title, pinned, cwd, locked, Some(session)))
     }
 
     /// Create a tab with **no shell behind it** — the restore path (see `bootstrap`). The row, the
@@ -1207,15 +1205,15 @@ impl AppController {
     /// table or the file descriptor table, which is the point — a restored layout of twenty tabs
     /// costs twenty grids at launch instead of twenty login shells.
     fn restore_tab(&self, group: Option<usize>, t: config::TabState) {
-        let id = self.dormant_tab(group, t.title, !t.auto, &t.cwd, t.dot, t.locked);
+        let id = self.dormant_tab(group, t.title, !t.auto, &t.cwd, t.locked);
         let mut m = self.model.borrow_mut();
         if t.archive != 0 && !m.tabs.iter().any(|a| a.archive == t.archive) {
             if let Some(tab) = m.tabs.iter_mut().find(|a| a.id == id) { tab.archive = t.archive; }
         }
     }
 
-    fn dormant_tab(&self, group: Option<usize>, title: String, pinned: bool, cwd: &str, dot: u8, locked: bool) -> u64 {
-        self.new_tab(group, title, pinned, cwd, dot, locked, None)
+    fn dormant_tab(&self, group: Option<usize>, title: String, pinned: bool, cwd: &str, locked: bool) -> u64 {
+        self.new_tab(group, title, pinned, cwd, locked, None)
     }
 
     /// Build the view + model entry for one tab and file it into its group. `session` is the result
@@ -1228,7 +1226,6 @@ impl AppController {
         title: String,
         pinned: bool,
         cwd: &str,
-        dot: u8,
         locked: bool,
         session: Option<(RawFd, libc::pid_t, String)>,
     ) -> u64 {
@@ -1270,7 +1267,6 @@ impl AppController {
             foreground: None,
             agent: None,
             status: Status::Idle,
-            dot,
             locked,
             view: v,
             master_fd: fd,
@@ -1332,7 +1328,7 @@ impl AppController {
                 doc.title = title;
                 doc.cwd = path;
             } else if activate {
-                docs.push(TabSnap { id, title, cwd: path, dot: 0, locked: false,
+                docs.push(TabSnap { id, title, cwd: path, locked: false,
                     state: Status::Idle, activity: false, bell: false });
             }
         }
@@ -1529,7 +1525,7 @@ impl AppController {
             Err(e) => return crate::launcher::error(&e),
         };
         if tool.new_session {
-            let Some(id) = self.spawn_tab(group, tool.name, true, &cwd, 0, false) else {
+            let Some(id) = self.spawn_tab(group, tool.name, true, &cwd, false) else {
                 return self.alert_spawn_failed();
             };
             if let Some(anchor) = active { self.place_tab_after(group, id, anchor); }
@@ -1571,7 +1567,7 @@ impl AppController {
             Some((_, g, cwd)) => (*g, self.new_tab_cwd(cwd.clone())),
             None => (None, String::new()),
         };
-        match self.spawn_tab(group, String::new(), false, &cwd, 0, false) {
+        match self.spawn_tab(group, String::new(), false, &cwd, false) {
             Some(id) => {
                 if let Some((active_id, _, _)) = anchor {
                     self.place_tab_after(group, id, active_id);
@@ -1604,7 +1600,7 @@ impl AppController {
                 .unwrap_or_default()
         };
         let cwd = self.new_tab_cwd(cwd);
-        match self.spawn_tab(Some(gi), String::new(), false, &cwd, 0, false) {
+        match self.spawn_tab(Some(gi), String::new(), false, &cwd, false) {
             Some(id) => {
                 self.select(id); // expands `gi` if it was collapsed, so the new row is visible
                 self.save();
@@ -2090,11 +2086,6 @@ impl AppController {
         self.model.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.locked).unwrap_or(false)
     }
 
-    /// A tab's current status-dot color index (0 = default/auto).
-    pub fn tab_dot(&self, id: u64) -> u8 {
-        self.model.borrow().tabs.iter().find(|t| t.id == id).map(|t| t.dot).unwrap_or(0)
-    }
-
     /// A tab's current title, as the rename box should seed itself with.
     pub fn tab_title(&self, id: u64) -> String {
         self.model.borrow().tabs.iter().find(|t| t.id == id).map(Tab::display_title).unwrap_or_default()
@@ -2108,19 +2099,6 @@ impl AppController {
     /// A group's current name, as the rename box should seed itself with.
     pub fn group_name(&self, gi: usize) -> String {
         self.model.borrow().group(gi).map(|g| g.name.clone()).unwrap_or_default()
-    }
-
-    /// Set a tab's color (index into sidebar::dot_colors; 0 = default/auto).
-    pub fn set_tab_dot(&self, id: u64, dot: u8) {
-        {
-            let mut m = self.model.borrow_mut();
-            match m.tabs.iter_mut().find(|t| t.id == id) {
-                Some(t) => t.dot = dot,
-                None => return,
-            }
-        }
-        self.save();
-        self.refresh_sidebar();
     }
 
     /// Rename a group.
@@ -2145,7 +2123,6 @@ impl AppController {
                 .map(|t| TabSnap {
                     id: t.id,
                     title: t.live_title(),
-                    dot: t.dot,
                     locked: t.locked,
                     state: t.status,
                     activity: t.activity,
@@ -2779,7 +2756,6 @@ impl AppController {
                 archive: t.archive,
                 title: t.display_title(),
                 cwd: t.cwd(),
-                dot: t.dot,
                 locked: t.locked,
                 auto: !t.pinned,
             })

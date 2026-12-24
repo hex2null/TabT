@@ -81,13 +81,9 @@ const GROUP_EDGE_BAND: f64 = 7.0;
 /// How many ⌘Z steps the search/rename boxes keep (they hold one short line, so this is plenty).
 const UNDO_DEPTH: usize = 64;
 
-/// The session icon's box in a tab row. Wider than the old 14pt terminal glyph because it stands
-/// where the status dot used to as well, and it is now the row's one interactive mark.
+/// Bounds of the session status icon.
 const ICON_W: f64 = 15.0;
 const ICON_H: f64 = 14.0;
-/// Diameter of the running pip badged onto a colored session's icon (see `draw_session_icon`).
-const PIP: f64 = 6.0;
-
 /// The symbol the session icon draws, resolved once.
 ///
 /// `apple.terminal` is SF Symbols 4 (macOS 13) and this app targets 12, where the lookup returns
@@ -104,19 +100,6 @@ fn tab_symbol() -> &'static str {
     NAME.with(|n| *n)
 }
 
-/// Hue of a default-colored session icon while a job is running. Idle and ended take the row's own
-/// text tiers instead, so an ordinary session is not colored at all — the green means "working",
-/// not "a terminal". A tab with an explicit color of its own keeps that instead, and only the
-/// *form* then tracks the state.
-///
-/// The theme's own green, not a fixed system one: every scheme defines one, so "working" is said in
-/// the colors the rest of the window is speaking. Same slot and same lift the picker's Green uses
-/// ([`dot_colors`]), so a running session and a tab painted green are the one green.
-fn dot_running() -> (f64, f64, f64) {
-    let t = theme::current();
-    t.on_card(t.vivid(2, 10))
-}
-
 // ---- Text hierarchy: derived from the active theme so it stays legible on light and dark themes.
 // The primary color is the theme foreground; weaker tiers blend it toward the background.
 fn text_primary() -> (f64, f64, f64) {
@@ -125,6 +108,13 @@ fn text_primary() -> (f64, f64, f64) {
 fn text_secondary() -> (f64, f64, f64) {
     let t = theme::current();
     theme::mix(t.fg, t.bg, 0.30)
+}
+pub(crate) fn action_color(hovered: bool) -> theme::Rgb {
+    if hovered {
+        text_primary()
+    } else {
+        text_secondary()
+    }
 }
 fn text_placeholder() -> (f64, f64, f64) {
     let t = theme::current();
@@ -145,38 +135,6 @@ fn text_weakest() -> (f64, f64, f64) {
 fn overlay(alpha: f64) -> Retained<NSColor> {
     let f = theme::current().fg;
     rgba(f.0, f.1, f.2, alpha)
-}
-
-/// The colors a tab can be given. Index 0 = Default (auto: the state's own hue); 1..=8 are explicit
-/// colors shown regardless of what the session is doing. Kept in sync with the tab color menu and
-/// the per-tab `dot` index persisted in the layout file.
-///
-/// They are the **theme's** colors, not a fixed set of system ones: a tab marked red on Gruvbox is
-/// that scheme's red, so a colored tab belongs to the window it sits in rather than importing
-/// another palette into it. Five of the eight are the ANSI 16's own hues, each taken from whichever
-/// of its two slots actually carries the color ([`theme::Theme::vivid`]); gray is the palette's
-/// bright black, the one neutral that is not already the uncolored default's tone; and the two the
-/// ANSI set has no color for are mixed from their neighbours in the theme's own hues — orange
-/// between red and yellow, pink between magenta and red. Each is then lifted for the card it is
-/// drawn on ([`theme::Theme::on_card`]), or a scheme that puts one at the panel's own luminance
-/// would leave that tab looking uncolored.
-///
-/// The slots are **positional and permanent**: the index is what `layout.conf` stores, so renaming
-/// or reordering one silently recolors tabs a user has already marked.
-pub fn dot_colors() -> [(&'static str, (f64, f64, f64)); 9] {
-    let t = theme::current();
-    let (red, yellow, purple) = (t.vivid(1, 9), t.vivid(3, 11), t.vivid(5, 13));
-    [
-        ("Default", (0.0, 0.0, 0.0)), // sentinel: never drawn directly (see draw_session_icon)
-        ("Red", t.on_card(red)),
-        ("Orange", t.on_card(theme::mix(red, yellow, 0.5))),
-        ("Yellow", t.on_card(yellow)),
-        ("Green", t.on_card(t.vivid(2, 10))),
-        ("Blue", t.on_card(t.vivid(4, 12))),
-        ("Purple", t.on_card(purple)),
-        ("Pink", t.on_card(theme::mix(purple, red, 0.5))),
-        ("Gray", t.on_card(t.color(8))),
-    ]
 }
 
 #[derive(Clone, Copy)]
@@ -230,7 +188,6 @@ enum Press {
     Tab(u64, usize),  // (tab id, index of its group)
     GroupMenu(usize), // "⋯" at the right of a group row; click to pop up the group menu
     TabMenu(u64),     // "⋯" at the right of a tab row; click to pop up the tab menu
-    TabDot(u64),      // the session icon at the left of a tab row; click to pick its color
     LoadMore,
     TabsLabel,        // session summary and activity center
     StyleMenu,        // bottom style row; click to pop up the color scheme menu
@@ -274,8 +231,7 @@ struct Row {
     kind: Press,
     selected: bool,
     collapsed: bool, // only meaningful for group rows: collapsed state
-    dot: u8,         // tab rows: status-dot color index (0 = default/auto)
-    state: Status, // tab rows: what the session is doing (drives the dot's form)
+    state: Status, // tab rows: what the session is doing (determines the status icon)
     activity: bool,      // tab rows: unseen output (brightens the label)
     bell: bool,          // tab rows: unseen BEL (shows a bell glyph)
     /// Group rows: how many sessions the group is hiding. 0 when it is expanded — the rows are
@@ -287,7 +243,7 @@ struct Row {
 pub struct SidebarIvars {
     controller: Cell<*const AppController>,
     font: Retained<NSFont>,
-    font_small: Retained<NSFont>,   // small font used for the ⌘F / ⌘, shortcut hints
+    font_small: Retained<NSFont>,   // counts, pagination and search hints
     font_section: Retained<NSFont>, // semibold label font of the "Sessions" / group section rows
     press: Cell<Press>,
     start_y: Cell<f64>,
@@ -332,8 +288,6 @@ pub struct SidebarIvars {
     redo: RefCell<Vec<(String, usize)>>,
     // Kind of the previous mutation, so a run of typing (or of deleting) collapses into one undo step.
     last_edit: Cell<EditKind>,
-    // Tab id the color-picker menu currently applies to (set when the menu opens).
-    dot_target: Cell<u64>,
 }
 
 /// What the last text mutation was, used to coalesce undo steps: consecutive mutations of the same
@@ -557,16 +511,6 @@ declare_class!(
                 ctrl.close_tab_user(id);
             }
         }
-
-        // Color picked from the status-dot menu: tag = DOT_COLORS index, applied to the pending tab.
-        #[method(pickDotColor:)]
-        fn pick_dot_color(&self, item: &NSMenuItem) {
-            let idx = unsafe { item.tag() } as u8;
-            let id = self.ivars().dot_target.get();
-            if let Some(ctrl) = self.controller() {
-                ctrl.set_tab_dot(id, idx);
-            }
-        }
     }
 );
 
@@ -607,7 +551,6 @@ impl SidebarView {
             undo: RefCell::new(Vec::new()),
             redo: RefCell::new(Vec::new()),
             last_edit: Cell::new(EditKind::None),
-            dot_target: Cell::new(0),
             bands: RefCell::new(Vec::new()),
         });
         unsafe { msg_send_id![super(this), initWithFrame: frame] }
@@ -763,14 +706,14 @@ impl SidebarView {
         // uses, so a click during the animation lands on whatever is actually under the pointer.
         let slot = self.search_h();
         if slot > 0.0 {
-            rows.push(Row { top: y, h: SEARCH_H * self.reveal(), indent: PAD, label: query.to_string(), kind: Press::Search, selected: false, collapsed: false, dot: 0, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
+            rows.push(Row { top: y, h: SEARCH_H * self.reveal(), indent: PAD, label: query.to_string(), kind: Press::Search, selected: false, collapsed: false, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
             y += slot;
         }
 
         for (kind, label) in ACTION_ROWS {
             rows.push(Row {
                 top: y, h: ROW_H, indent: TAB_INDENT, label: label.into(), kind,
-                selected: false, collapsed: false, dot: 0, locked: false,
+                selected: false, collapsed: false, locked: false,
                 state: Status::Idle, activity: false, bell: false, count: 0,
             });
             y += ROW_H;
@@ -781,7 +724,7 @@ impl SidebarView {
         // and loose sessions sharing one ordered list, this is the title of the whole list rather
         // than the header of one half of it — and it stays the anchor a drop can aim at when the
         // list is empty.
-        rows.push(Row { top: y - scroll, h: SECTION_H, indent: PAD, label: "Sessions".to_string(), kind: Press::TabsLabel, selected: false, collapsed: false, dot: 0, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
+        rows.push(Row { top: y - scroll, h: SECTION_H, indent: PAD, label: "Sessions".to_string(), kind: Press::TabsLabel, selected: false, collapsed: false, locked: false, state: Status::Idle, activity: false, bell: false, count: 0 });
         y += SECTION_H;
 
         let start = rows.len();
@@ -825,7 +768,7 @@ impl SidebarView {
                     }
                     shown += 1;
                     let selected = snap.active == Some(t.id);
-                    rows.push(Row { top: y, h: ROW_H, indent: TAB_INDENT, label: t.title.clone(), kind: Press::Tab(t.id, UNGROUPED), selected, collapsed: false, dot: t.dot, locked: t.locked, state: t.state, activity: t.activity, bell: t.bell, count: 0 });
+                    rows.push(Row { top: y, h: ROW_H, indent: TAB_INDENT, label: t.title.clone(), kind: Press::Tab(t.id, UNGROUPED), selected, collapsed: false, locked: t.locked, state: t.state, activity: t.activity, bell: t.bell, count: 0 });
                     y += ROW_H;
                 }
                 ItemSnap::Group(g) => {
@@ -838,7 +781,7 @@ impl SidebarView {
                     // matches are listed underneath it regardless of collapsed state, so a count there
                     // would contradict what is on screen.
                     let hidden = if g.collapsed && q.is_empty() { g.tabs.len() } else { 0 };
-                    rows.push(Row { top: y, h: ROW_H, indent: TAB_INDENT, label: g.name.clone(), kind: Press::Group(g.index), selected: false, collapsed: g.collapsed, dot: 0, locked: false, state: Status::Idle,
+                    rows.push(Row { top: y, h: ROW_H, indent: TAB_INDENT, label: g.name.clone(), kind: Press::Group(g.index), selected: false, collapsed: g.collapsed, locked: false, state: Status::Idle,
                         activity: hidden > 0 && g.tabs.iter().any(|t| t.activity),
                         bell: hidden > 0 && g.tabs.iter().any(|t| t.bell || t.state.attention()),
                         count: hidden });
@@ -851,7 +794,7 @@ impl SidebarView {
                         if page == Some(shown) { break 'items; }
                         shown += 1;
                         let selected = snap.active == Some(t.id);
-                        rows.push(Row { top: y, h: ROW_H, indent: GROUP_TAB_INDENT, label: t.title.clone(), kind: Press::Tab(t.id, g.index), selected, collapsed: false, dot: t.dot, locked: t.locked, state: t.state, activity: t.activity, bell: t.bell, count: 0 });
+                        rows.push(Row { top: y, h: ROW_H, indent: GROUP_TAB_INDENT, label: t.title.clone(), kind: Press::Tab(t.id, g.index), selected, collapsed: false, locked: t.locked, state: t.state, activity: t.activity, bell: t.bell, count: 0 });
                         y += ROW_H;
                     }
                 }
@@ -860,7 +803,7 @@ impl SidebarView {
         if page.is_some() {
             rows.push(Row {
                 top: y, h: ROW_H, indent: 0.0, label: "Load more".into(),
-                kind: Press::LoadMore, selected: false, collapsed: false, dot: 0,
+                kind: Press::LoadMore, selected: false, collapsed: false,
                 locked: false, state: Status::Idle, activity: false, bell: false, count: 0,
             });
         }
@@ -877,13 +820,11 @@ impl SidebarView {
         vec![Row {
             top: y,
             h: FROW_H,
-            indent: PAD,
+            indent: TAB_INDENT,
             label: "Settings".to_string(),
             kind: Press::StyleMenu,
             selected: false,
             collapsed: false,
-           
-            dot: 0,
             locked: false,
             state: Status::Idle,
             activity: false,
@@ -1043,20 +984,25 @@ impl SidebarView {
         let inset = rect(HPAD, row.top + 1.0, w - 2.0 * HPAD, row.h - 2.0);
         let vmid = |ih: f64| row.top + (row.h - ih) / 2.0; // vertically center icon/text
 
-        if matches!(row.kind, Press::NewTab | Press::NewGroup) {
+        let action_symbol = match row.kind {
+            Press::NewTab => Some("plus"),
+            Press::NewGroup => Some("folder.badge.plus"),
+            Press::StyleMenu => Some("gearshape"),
+            _ => None,
+        };
+        if let Some(symbol) = action_symbol {
             if hovered {
                 round_fill(inset, 7.0, &overlay(ROW_HOVER));
             }
-            let (symbol, shortcut) = if row.kind == Press::NewTab {
-                ("plus", "⌘T")
-            } else {
-                ("folder.badge.plus", "⇧⌘N")
-            };
-            let fg = if hovered { text_primary() } else { text_secondary() };
+            let fg = action_color(hovered);
             draw_symbol(symbol, rect(row.indent, vmid(ICON_H), ICON_W, ICON_H), fg);
             let x = row.indent + ICON_W + 8.0;
-            draw_truncated(&row.label, rect(x, vmid(16.0), (w - x - 56.0).max(0.0), 18.0), &self.ivars().font, fg);
-            self.draw_badge(shortcut, w - HPAD - 8.0, row.top + row.h / 2.0);
+            draw_truncated(
+                &row.label,
+                rect(x, vmid(16.0), (w - x - TAB_INDENT).max(0.0), 18.0),
+                &self.ivars().font,
+                fg,
+            );
             return;
         }
 
@@ -1083,44 +1029,30 @@ impl SidebarView {
             return;
         }
 
-        // ---- Group title: section label + system folder icon ----
+        // ---- Group title: section label ----
         if let Press::Group(_) = row.kind {
             if hovered {
                 round_fill(inset, 7.0, &overlay(ROW_HOVER));
             }
-            let folder = if row.collapsed { "folder.fill" } else { "folder" };
-            let icon = rect(row.indent, vmid(12.0), ICON_W, 12.0);
-            if row.bell {
-                draw_symbol("bell.fill", icon, dot_colors()[3].1);
+            let label_x = row.indent;
+            let theme = theme::current();
+            let label_color = if row.bell {
+                theme.on_card(theme.vivid(3, 11))
+            } else if row.activity {
+                theme.on_card(theme.vivid(4, 12))
             } else {
-                draw_symbol(folder, icon, if row.activity { dot_colors()[5].1 } else { text_placeholder() });
-            }
-            let label_x = row.indent + ICON_W + 8.0;
+                text_placeholder()
+            };
             let trailing = if hovered { 60.0 } else { 40.0 };
-            draw_truncated(&row.label, rect(label_x, vmid(13.0), (w - trailing - label_x).max(0.0), 15.0), &self.ivars().font_section, text_placeholder());
+            draw_truncated(&row.label, rect(label_x, vmid(13.0), (w - trailing - label_x).max(0.0), 15.0), &self.ivars().font_section, label_color);
             // The "⋯" takes the slot on hover, the same way a session row's lock glyph yields to
             // it: the count is a standing fact and can wait until the pointer leaves.
             if hovered {
                 draw_symbol("plus", rect(w - 52.0, vmid(12.0), 16.0, 12.0), text_secondary());
-                draw_symbol("ellipsis", rect(w - 28.0, vmid(11.0), 16.0, 11.0), text_placeholder());
+                Self::draw_more_menu(w, vmid(0.0));
             } else if row.count > 0 {
                 self.draw_badge(&row.count.to_string(), w - HPAD - 8.0, row.top + row.h / 2.0);
             }
-            return;
-        }
-
-        // ---- Bottom settings row: gear + Settings + ⌘, badge (8px inset inside the container) ----
-        if let Press::StyleMenu = row.kind {
-            if hovered {
-                round_fill(inset, 7.0, &overlay(ROW_HOVER));
-            }
-            let ip = 8.0; // inset relative to the hover container (HPAD..w-HPAD)
-            let col = text_secondary(); // theme-aligned foreground
-            draw_symbol("gearshape", rect(HPAD + ip, vmid(15.0), 15.0, 15.0), col);
-            let attrs = make_attrs(&self.ivars().font, Some(&ns_color(col)));
-            let ns = NSString::from_str(&row.label);
-            unsafe { ns.drawAtPoint_withAttributes(NSPoint::new(HPAD + ip + 22.0, vmid(16.0)), Some(&attrs)) };
-            self.draw_badge("⌘,", w - HPAD - ip, row.top + row.h / 2.0);
             return;
         }
 
@@ -1145,11 +1077,9 @@ impl SidebarView {
         // Name truncates with an ellipsis; leaves room for the right-side meta / "⋯".
         let name_x = row.indent + ICON_W + 8.0;
         draw_truncated(&row.label, rect(name_x, vmid(16.0), (w - 40.0 - name_x).max(0.0), 18.0), &self.ivars().font, fg);
-        // Right side, in priority order: "⋯" while hovered (so the menu — including Unlock — is
-        // reachable on any tab); then a bell, which is an event and outranks the standing facts;
-        // then a lock glyph for locked tabs, "⋯" for the selected tab, and nothing at rest.
+        // Hover reveals the menu in the same slot as alerts and the lock.
         if hovered {
-            draw_symbol("ellipsis", rect(w - 28.0, vmid(11.0), 16.0, 11.0), text_placeholder());
+            Self::draw_more_menu(w, vmid(0.0));
         } else if row.bell {
             draw_symbol("bell.fill", rect(w - 26.0, vmid(12.0), 12.0, 12.0), fg);
         } else if row.activity {
@@ -1158,44 +1088,41 @@ impl SidebarView {
             round_fill(rect(w - 23.0, vmid(6.0), 6.0, 6.0), 3.0, &ns_color(text_placeholder()));
         } else if row.locked {
             draw_symbol("lock.fill", rect(w - 26.0, vmid(12.0), 11.0, 12.0), text_placeholder());
-        } else if row.selected {
-            draw_symbol("ellipsis", rect(w - 28.0, vmid(11.0), 16.0, 11.0), text_placeholder());
         }
     }
 
-    /// The session icon: one glyph carrying what the session is doing *and* the color the user
-    /// picked for the tab.
+    fn draw_more_menu(width: f64, center_y: f64) {
+        const RADIUS: f64 = 1.75;
+        let color = ns_color(text_secondary());
+        let center_x = width - 22.0;
+        for offset in [-6.0, 0.0, 6.0] {
+            let bounds = rect(
+                center_x + offset - RADIUS,
+                center_y - RADIUS,
+                2.0 * RADIUS,
+                2.0 * RADIUS,
+            );
+            round_fill(bounds, RADIUS, &color);
+        }
+    }
+
     fn draw_session_icon(row: &Row, fg: theme::Rgb, y: f64) {
         if matches!(row.kind, Press::Tab(id, _) if crate::documents::is_document(id)) {
             draw_symbol("doc.text", rect(row.indent, y, ICON_W, ICON_H), fg);
             return;
         }
-        // Index defensively: the color index comes from the on-disk layout file and may be anything.
-        let explicit = dot_colors().get(row.dot as usize).filter(|_| row.dot != 0).map(|(_, c)| *c);
-        let (symbol, status_color) = match row.state {
-            Status::Waiting => ("pause.circle.fill", Some(dot_colors()[3].1)),
-            Status::Error => ("exclamationmark.triangle.fill", Some(dot_colors()[1].1)),
-            Status::Running => (tab_symbol(), Some(dot_running())),
-            Status::Ended => ("xmark.circle", None),
-            Status::Idle => (tab_symbol(), None),
+        let theme = theme::current();
+        let (symbol, color) = match row.state {
+            Status::Waiting => ("pause.circle.fill", theme.on_card(theme.vivid(3, 11))),
+            Status::Error => (
+                "exclamationmark.triangle.fill",
+                theme.on_card(theme.vivid(1, 9)),
+            ),
+            Status::Running => (tab_symbol(), theme.on_card(theme.vivid(2, 10))),
+            Status::Ended => ("xmark.circle", text_placeholder()),
+            Status::Idle => (tab_symbol(), fg),
         };
-        let hue = match (explicit, row.state) {
-            (Some(c), Status::Ended) => theme::mix(c, text_placeholder(), 0.45),
-            (None, Status::Ended) => text_placeholder(),
-            _ => explicit.or(status_color).unwrap_or(fg),
-        };
-        let icon = rect(row.indent, y, ICON_W, ICON_H);
-        draw_symbol(symbol, icon, hue);
-        // A custom tab color keeps the glyph. Its corner carries the status color.
-        if let (Some(_), Some(color)) = (explicit, status_color) {
-            let (bx, by) = (icon.origin.x + ICON_W - PIP + 1.0, y - 1.0);
-            // A halo in the card's own surface first: the disc sits on the glyph's top-right
-            // stroke (this view is flipped, so `y - 1` is above), and without that gap the two
-            // merge into one blob of the tab's color.
-            let card = theme::current().card_bg();
-            round_fill(rect(bx - 1.0, by - 1.0, PIP + 2.0, PIP + 2.0), (PIP + 2.0) / 2.0, &ns_color(card));
-            round_fill(rect(bx, by, PIP, PIP), PIP / 2.0, &ns_color(color));
-        }
+        draw_symbol(symbol, rect(row.indent, y, ICON_W, ICON_H), color);
     }
 
     /// Shortcut hint: small monospace text right-aligned to `right_x`, vertically centered at `cy` (no background).
@@ -1568,12 +1495,6 @@ impl SidebarView {
             Press::Group(gi) if x >= w - 32.0 => Press::GroupMenu(gi),
             Press::Group(gi) if x >= w - 56.0 => Press::GroupAdd(gi),
             Press::Tab(id, _) if x >= w - 32.0 => Press::TabMenu(id),
-            Press::Tab(id, grp) => {
-                let indent = if grp == UNGROUPED { TAB_INDENT } else { GROUP_TAB_INDENT };
-                if !crate::documents::is_document(id) && x >= indent - 3.0 && x <= indent + ICON_W + 3.0 {
-                    Press::TabDot(id)
-                } else { row }
-            }
             _ => row,
         }
     }
@@ -1590,7 +1511,7 @@ impl SidebarView {
         let row = self.row_at(&snap, y, &query);
         // A press outside the focused input leaves it: the rename is abandoned, the search box drops
         // back to its resting look. A press inside the box is swallowed so the input keeps focus.
-        // Both tests use the raw row hit, before the "⋯"/dot sub-areas below are split out of it.
+        // Both tests use the raw row hit, before the "⋯" sub-areas below are split out of it.
         if let Some(what) = self.ivars().editing.get() {
             // The rename box covers its whole row, so any press on that row lands inside the box.
             if what.matches(row) {
@@ -1615,12 +1536,7 @@ impl SidebarView {
         let horizontal = (p.x - self.ivars().cur_x.get()).abs() > 5.0;
         let dragging = self.ivars().dragging.get();
         match self.ivars().press.get() {
-            Press::Tab(id, _) | Press::TabDot(id) if dragging || horizontal || vertical => {
-                // An icon click still opens the color picker. Dragging the icon
-                // moves the same session as dragging its title.
-                if !dragging && matches!(self.ivars().press.get(), Press::TabDot(_)) {
-                    self.ivars().press.set(Press::Tab(id, UNGROUPED));
-                }
+            Press::Tab(id, _) if dragging || horizontal || vertical => {
                 if let Some(ctrl) = self.controller() { ctrl.drag_feedback(id); }
             }
             Press::Group(_) if (dragging || vertical) && self.ivars().query.borrow().is_empty() => {}
@@ -1711,7 +1627,6 @@ impl SidebarView {
                 }
                 Press::GroupMenu(gi) => self.open_group_menu(gi),
                 Press::TabMenu(id) => self.open_tab_menu(id),
-                Press::TabDot(id) => self.open_dot_menu(id),
                 Press::StyleMenu => {
                     if let Some(c) = self.controller() {
                         c.open_settings();
@@ -1961,43 +1876,6 @@ impl SidebarView {
             unsafe { close.setEnabled(false) };
         }
         menu.addItem(&close);
-        self.popup(&menu);
-    }
-
-    /// Tab color picker: the classic colors + "Default", each with a swatch and a checkmark on the
-    /// tab's current color.
-    ///
-    /// The swatch is the **session icon itself**, in the color being offered, not the round dot it
-    /// used to be. Now that hue is the icon's only variable ([`Self::draw_session_icon`]), a disc
-    /// here would be a preview of something the sidebar never draws; the glyph shows the row exactly
-    /// as picking that entry would leave it.
-    ///
-    /// It goes to the item as a **vector** symbol image ([`view::symbol_image`]), at the point size
-    /// the row's own icon resolves to. Rasterizing it here — lockFocus over an `ICON_W`×`ICON_H`
-    /// image, then [`draw_symbol`] — would clip it: `draw_symbol` centers a symbol at its *natural*
-    /// size, which for a wide glyph overruns that box, harmlessly in an unclipped row view and
-    /// invisibly-but-really inside an image whose bounds are the clip.
-    fn open_dot_menu(&self, id: u64) {
-        let mtm = MainThreadMarker::new().expect("main thread");
-        self.ivars().dot_target.set(id);
-        // Look up this tab's current color index to check the matching item.
-        let cur = self.controller().map(|c| c.tab_dot(id)).unwrap_or(0);
-        let menu = NSMenu::new(mtm);
-        for (i, (name, rgb)) in dot_colors().iter().enumerate() {
-            let item = self.menu_item(name, sel!(pickDotColor:), i as isize);
-            // Slot 0's color is a sentinel and must never be drawn; "Default" previews as the tone
-            // an uncolored row actually gets, so every entry in the list carries a glyph.
-            let tone = if i == 0 { text_secondary() } else { *rgb };
-            if let Some(img) = view::symbol_image(tab_symbol(), ICON_H * 0.92, tone) {
-                unsafe { item.setImage(Some(&img)) };
-            }
-            if i as u8 == cur {
-                unsafe {
-                    let _: () = msg_send![&item, setState: 1isize];
-                }
-            }
-            menu.addItem(&item);
-        }
         self.popup(&menu);
     }
 
@@ -2488,9 +2366,17 @@ extern "C" fn search_anim_tick(ctx: *mut c_void) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn clicking_a_session_icon_targets_its_tab() {
+        for (group, x) in [(UNGROUPED, TAB_INDENT), (0, GROUP_TAB_INDENT)] {
+            let tab = Press::Tab(1, group);
+            assert!(SidebarView::target(tab, x + ICON_W / 2.0, 180.0, false) == tab);
+        }
+    }
+
     fn navigation_fixture() -> Snapshot {
         let tab = |id, name: &str| TabSnap {
-            id, title: name.into(), cwd: String::new(), dot: 0, locked: false,
+            id, title: name.into(), cwd: String::new(), locked: false,
             state: Status::Idle, bell: false, activity: false,
         };
         let mut waiting = tab(2, "Claude");
@@ -2595,7 +2481,6 @@ mod tests {
             kind,
             selected: false,
             collapsed: false,
-            dot: 0,
             state: Status::Idle,
             activity: false,
             bell: false,

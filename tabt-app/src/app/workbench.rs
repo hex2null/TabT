@@ -236,7 +236,6 @@ struct Closed {
     title: String,
     cwd: String,
     group: Option<String>,
-    dot: u8,
     pinned: bool,
     text: String,
 }
@@ -669,7 +668,6 @@ impl AppController {
                 .group_of(id)
                 .and_then(|gi| m.group(gi))
                 .map(|g| g.name.clone()),
-            dot: t.dot,
             pinned: t.pinned,
             text: if !self.bench.history.get() {
                 String::new()
@@ -694,7 +692,7 @@ impl AppController {
             .borrow()
             .groups()
             .position(|g| Some(&g.name) == c.group.as_ref());
-        let Some(id) = self.spawn_tab(group, c.title.clone(), c.pinned, &c.cwd, c.dot, false)
+        let Some(id) = self.spawn_tab(group, c.title.clone(), c.pinned, &c.cwd, false)
         else {
             self.bench.closed.borrow_mut().push(c);
             return self.alert_spawn_failed();
